@@ -287,6 +287,8 @@ const char *json_segment_type(json_object *jobj_segment);
 uint64_t json_segment_get_iv_offset(json_object *jobj_segment);
 uint64_t json_segment_get_size(json_object *jobj_segment, unsigned blockwise);
 const char *json_segment_get_cipher(json_object *jobj_segment);
+bool json_segment_is_hw_wrapped(json_object *jobj_segment);
+bool json_segment_is_hw_wrapped_integrity(json_object *jobj_segment);
 uint32_t json_segment_get_sector_size(json_object *jobj_segment);
 int json_segment_get_opal_segment_id(json_object *jobj_segment, uint32_t *ret_opal_segment_id);
 int json_segment_get_opal_key_size(json_object *jobj_segment, size_t *ret_key_size);

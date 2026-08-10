@@ -1007,6 +1007,10 @@ static int action_status(void)
 			log_std("  cipher:  %s-%s\n", crypt_get_cipher(cd), crypt_get_cipher_mode(cd));
 			log_std("  keysize: %d [bits]\n", (crypt_get_volume_key_size(cd) - crypt_get_hw_encryption_key_size(cd)) * 8);
 			log_std("  key location: %s\n", (cad.flags & CRYPT_ACTIVATE_KEYRING_KEY) ? "keyring" : "dm-crypt");
+		} else if (hw_enc == CRYPT_INLINE_HW_WRAPPED) {
+			log_std("  encryption: dm-inlinecrypt with hardware-wrapped key\n");
+			log_std("  cipher:  %s-%s\n", crypt_get_cipher(cd), crypt_get_cipher_mode(cd));
+			log_std("  wrapped key blob: %d [bytes]\n", crypt_get_volume_key_size(cd));
 		}
 
 		if (ip.integrity)

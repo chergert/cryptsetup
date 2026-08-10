@@ -2387,14 +2387,16 @@ static reenc_status_t reenc_refresh_helper_devices(struct crypt_device *cd, cons
 	 *
 	 * In other words: always suspend the stack from top to bottom!
 	 */
-	r = dm_suspend_device(cd, overlay, DM_SUSPEND_SKIP_LOCKFS | DM_SUSPEND_NOFLUSH);
+	r = dm_suspend_device(cd, overlay, DM_SUSPEND_SKIP_LOCKFS | DM_SUSPEND_NOFLUSH,
+			DM_UNKNOWN);
 	if (r) {
 		log_err(cd, _("Failed to suspend device %s."), overlay);
 		return REENC_ERR_ROLLBACK_MEMORY;
 	}
 
 	/* suspend HZ device */
-	r = dm_suspend_device(cd, hotzone, DM_SUSPEND_SKIP_LOCKFS | DM_SUSPEND_NOFLUSH);
+	r = dm_suspend_device(cd, hotzone, DM_SUSPEND_SKIP_LOCKFS | DM_SUSPEND_NOFLUSH,
+			DM_UNKNOWN);
 	if (r) {
 		log_err(cd, _("Failed to suspend device %s."), hotzone);
 		return REENC_ERR_ROLLBACK_MEMORY;
@@ -2963,7 +2965,7 @@ static int reencrypt_decrypt_with_datashift_init(struct crypt_device *cd,
 	}
 
 	if (name) {
-		r = dm_suspend_device(cd, name, DM_SUSPEND_SKIP_LOCKFS);
+		r = dm_suspend_device(cd, name, DM_SUSPEND_SKIP_LOCKFS, DM_UNKNOWN);
 		if (r) {
 			log_err(cd, _("Failed to suspend device %s."), name);
 			goto out;

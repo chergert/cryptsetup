@@ -243,6 +243,8 @@ bool LUKS2_segment_set_size(struct luks2_hdr *hdr,
 bool LUKS2_segment_is_hw_opal(struct luks2_hdr *hdr, int segment);
 bool LUKS2_segment_is_hw_opal_crypt(struct luks2_hdr *hdr, int segment);
 bool LUKS2_segment_is_hw_opal_only(struct luks2_hdr *hdr, int segment);
+bool LUKS2_segment_is_hw_wrapped(struct luks2_hdr *hdr, int segment);
+bool LUKS2_segment_is_hw_wrapped_integrity(struct luks2_hdr *hdr, int segment);
 
 int LUKS2_get_opal_segment_number(struct luks2_hdr *hdr, int segment,
 				  uint32_t *ret_opal_segment_number);
@@ -362,6 +364,7 @@ int LUKS2_activate(struct crypt_device *cd,
 	const char *name,
 	struct volume_key *crypt_key,
 	struct volume_key *opal_key,
+	struct volume_key *integrity_key,
 	uint32_t flags);
 
 int LUKS2_activate_multi(struct crypt_device *cd,
@@ -390,7 +393,8 @@ int LUKS2_generate_hdr(
 	uint64_t keyslots_size_bytes,
 	uint64_t device_size_bytes,
 	uint32_t opal_segment_number,
-	uint32_t opal_key_size);
+	uint32_t opal_key_size,
+	bool hw_wrapped_key);
 
 int LUKS2_hdr_get_storage_params(struct crypt_device *cd,
 			    uint64_t alignment_offset_bytes,

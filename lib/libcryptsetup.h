@@ -473,6 +473,8 @@ int crypt_get_type_defaults(const char *type, struct crypt_type_defaults *defaul
 #define CRYPT_OPAL_HW_ONLY   INT16_C(1)
 /** SW encryption stacked over OPAL HW encryption  */
 #define CRYPT_SW_AND_OPAL_HW INT16_C(2)
+/** Inline encryption using a hardware-wrapped key */
+#define CRYPT_INLINE_HW_WRAPPED INT16_C(3)
 /** @} */
 
 /**
@@ -492,9 +494,9 @@ int crypt_get_hw_encryption_type(struct crypt_device *cd);
 int crypt_get_hw_opal_sum_enabled(struct crypt_device *cd);
 
 /**
- * Get HW encryption (like OPAL) key size (in bytes)
+ * Get OPAL HW encryption key size (in bytes)
  *
- * @return key size or @e 0 if no HW encryption is used.
+ * @return OPAL key size or @e 0 if OPAL is not used.
  */
 int crypt_get_hw_encryption_key_size(struct crypt_device *cd);
 
@@ -730,6 +732,83 @@ int crypt_format_luks2_opal(struct crypt_device *cd,
 	size_t volume_keys_size,
 	struct crypt_params_luks2 *params,
 	struct crypt_params_hw_opal *opal_params);
+
+/**
+ * Generate a long-term hardware-wrapped key on the data device.
+ *
+ * @param cd crypt device handle
+ * @param wrapped_key generated key allocated with crypt_safe_alloc
+ * @param wrapped_key_size generated key size in bytes
+ *
+ * @return @e 0 on success or negative errno value otherwise.
+ */
+int crypt_hw_wrapped_key_generate(struct crypt_device *cd,
+	char **wrapped_key,
+	size_t *wrapped_key_size);
+
+/**
+ * Import a raw key into long-term hardware-wrapped form on the data device.
+ *
+ * @param cd crypt device handle
+ * @param raw_key raw key to import
+ * @param raw_key_size raw key size in bytes
+ * @param wrapped_key imported key allocated with crypt_safe_alloc
+ * @param wrapped_key_size imported key size in bytes
+ *
+ * @return @e 0 on success or negative errno value otherwise.
+ */
+int crypt_hw_wrapped_key_import(struct crypt_device *cd,
+	const char *raw_key,
+	size_t raw_key_size,
+	char **wrapped_key,
+	size_t *wrapped_key_size);
+
+/** Size in bytes of a hardware-derived software secret. */
+#define CRYPT_HW_WRAPPED_KEY_SW_SECRET_SIZE 32
+
+/**
+ * Derive a software secret from a long-term hardware-wrapped key.
+ *
+ * The secret is cryptographically isolated from the inline data-encryption
+ * key. It is allocated with crypt_safe_alloc() and must be released with
+ * crypt_safe_free().
+ *
+ * @param cd crypt device handle initialized on the data device
+ * @param wrapped_key long-term hardware-wrapped key
+ * @param wrapped_key_size wrapped key size in bytes
+ * @param secret derived secret allocated with crypt_safe_alloc
+ * @param secret_size derived secret size in bytes
+ *
+ * @return @e 0 on success, @e -EOPNOTSUPP when the device does not support
+ * derivation, @e -EBADMSG for an invalid wrapped key, @e -EOVERFLOW for an
+ * undersized kernel output buffer, or another negative errno value.
+ */
+int crypt_hw_wrapped_key_derive_secret(struct crypt_device *cd,
+	const char *wrapped_key,
+	size_t wrapped_key_size,
+	char **secret,
+	size_t *secret_size);
+
+/**
+ * Create a LUKS2 device using dm-inlinecrypt and a hardware-wrapped key.
+ *
+ * @param cd crypt device handle
+ * @param cipher encryption cipher; currently must be @c aes
+ * @param cipher_mode encryption mode; currently must be @c xts-plain64
+ * @param uuid requested UUID or @e NULL
+ * @param wrapped_key long-term hardware-wrapped volume key
+ * @param wrapped_key_size wrapped key size in bytes
+ * @param params LUKS2 parameters
+ *
+ * @return @e 0 on success or negative errno value otherwise.
+ */
+int crypt_format_luks2_hw_wrapped(struct crypt_device *cd,
+	const char *cipher,
+	const char *cipher_mode,
+	const char *uuid,
+	const char *wrapped_key,
+	size_t wrapped_key_size,
+	struct crypt_params_luks2 *params);
 
 /**
  * Create (format) new integrity-protected device using integrity inline mode (HW sector tags).
@@ -1628,6 +1707,10 @@ uint64_t crypt_get_active_integrity_failures(struct crypt_device *cd,
 #define CRYPT_REQUIREMENT_OPAL			(UINT32_C(1) << 2)
 /** Device configured with inline HW tags */
 #define CRYPT_REQUIREMENT_INLINE_HW_TAGS	(UINT32_C(1) << 3)
+/** Device configured with a hardware-wrapped inline encryption key */
+#define CRYPT_REQUIREMENT_HW_WRAPPED_KEY	(UINT32_C(1) << 4)
+/** Device configured with hardware-wrapped encryption and internal dm-integrity HMAC */
+#define CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY (UINT32_C(1) << 5)
 /** unknown requirement in header (output only) */
 #define CRYPT_REQUIREMENT_UNKNOWN		(UINT32_C(1) << 31)
 

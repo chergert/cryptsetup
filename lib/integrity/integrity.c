@@ -249,11 +249,14 @@ int INTEGRITY_tag_size(const char *integrity,
 	return iv_tag_size + auth_tag_size;
 }
 
-int INTEGRITY_create_dmd_device(struct crypt_device *cd,
+static int integrity_create_dmd_device(struct crypt_device *cd,
 		       const struct crypt_params_integrity *params,
 		       struct volume_key *vk,
 		       struct volume_key *journal_crypt_key,
 		       struct volume_key *journal_mac_key,
+		       struct device *metadata_device,
+		       struct device *data_device,
+		       uint64_t data_offset_sectors,
 		       struct crypt_dm_active_device *dmd,
 		       uint32_t flags, uint32_t sb_flags)
 {
@@ -273,16 +276,48 @@ int INTEGRITY_create_dmd_device(struct crypt_device *cd,
 	if (sb_flags & SB_FLAG_INLINE)
 		dmd->flags |= (CRYPT_ACTIVATE_NO_JOURNAL | CRYPT_ACTIVATE_INLINE_MODE);
 
-	r = INTEGRITY_data_sectors(cd, INTEGRITY_metadata_device(cd),
-				   crypt_get_data_offset(cd) * SECTOR_SIZE, &dmd->size);
+	r = INTEGRITY_data_sectors(cd, metadata_device,
+				   data_offset_sectors * SECTOR_SIZE, &dmd->size);
 	if (r < 0)
 		return r;
 
 	return dm_integrity_target_set(cd, &dmd->segment, 0, dmd->size,
-			INTEGRITY_metadata_device(cd), crypt_data_device(cd),
-			crypt_get_integrity_tag_size(cd), crypt_get_data_offset(cd),
+			metadata_device, data_device,
+			crypt_get_integrity_tag_size(cd), data_offset_sectors,
 			crypt_get_sector_size(cd), vk, journal_crypt_key,
 			journal_mac_key, params);
+}
+
+int INTEGRITY_create_dmd_device(struct crypt_device *cd,
+		       const struct crypt_params_integrity *params,
+		       struct volume_key *vk,
+		       struct volume_key *journal_crypt_key,
+		       struct volume_key *journal_mac_key,
+		       struct crypt_dm_active_device *dmd,
+		       uint32_t flags, uint32_t sb_flags)
+{
+	return integrity_create_dmd_device(cd, params, vk, journal_crypt_key,
+			journal_mac_key, INTEGRITY_metadata_device(cd),
+			crypt_data_device(cd), crypt_get_data_offset(cd), dmd,
+			flags, sb_flags);
+}
+
+int INTEGRITY_create_dmd_device_on_device(struct crypt_device *cd,
+		       const struct crypt_params_integrity *params,
+		       struct volume_key *vk,
+		       struct volume_key *journal_crypt_key,
+		       struct volume_key *journal_mac_key,
+		       struct device *device,
+		       uint64_t device_offset_sectors,
+		       struct crypt_dm_active_device *dmd,
+		       uint32_t flags, uint32_t sb_flags)
+{
+	if (!device)
+		return -EINVAL;
+
+	return integrity_create_dmd_device(cd, params, vk, journal_crypt_key,
+			journal_mac_key, device, device, device_offset_sectors,
+			dmd, flags, sb_flags);
 }
 
 int INTEGRITY_activate_dmd_device(struct crypt_device *cd,
@@ -420,11 +455,13 @@ static int _create_reduced_device(struct crypt_device *cd,
 	return r;
 }
 
-int INTEGRITY_format(struct crypt_device *cd,
+static int integrity_format(struct crypt_device *cd,
 		     const struct crypt_params_integrity *params,
 		     struct volume_key *integrity_key,
 		     struct volume_key *journal_crypt_key,
 		     struct volume_key *journal_mac_key,
+		     struct device *backing_device,
+		     uint64_t backing_device_offset_sectors,
 		     uint64_t backing_device_sectors,
 		     uint32_t *sb_flags,
 		     bool integrity_inline)
@@ -448,7 +485,18 @@ int INTEGRITY_format(struct crypt_device *cd,
 	if (r < 0 || (size_t)r >= sizeof(tmp_name))
 		return -EINVAL;
 
-	p_metadata_device = INTEGRITY_metadata_device(cd);
+	if (backing_device && backing_device_sectors)
+		return -EINVAL;
+
+	if (backing_device) {
+		p_metadata_device = backing_device;
+		p_data_device = backing_device;
+		data_offset_sectors = backing_device_offset_sectors;
+	} else {
+		p_metadata_device = INTEGRITY_metadata_device(cd);
+		p_data_device = crypt_data_device(cd);
+		data_offset_sectors = crypt_get_data_offset(cd);
+	}
 
 	if (backing_device_sectors) {
 		r = snprintf(reduced_device_name, sizeof(reduced_device_name),
@@ -469,9 +517,6 @@ int INTEGRITY_format(struct crypt_device *cd,
 		p_data_device = reduced_device;
 		if (p_metadata_device == crypt_data_device(cd))
 			p_metadata_device = reduced_device;
-	} else {
-		data_offset_sectors = crypt_get_data_offset(cd);
-		p_data_device = crypt_data_device(cd);
 	}
 
 	if (integrity_inline)
@@ -510,8 +555,14 @@ int INTEGRITY_format(struct crypt_device *cd,
 		goto err;
 
 	/* reload sb_flags from superblock (important for SB_FLAG_INLINE) */
-	if (sb_flags)
-		r = INTEGRITY_read_sb(cd, NULL, sb_flags);
+	if (sb_flags) {
+		struct superblock sb;
+
+		r = INTEGRITY_read_superblock(cd, p_metadata_device,
+				data_offset_sectors * SECTOR_SIZE, &sb);
+		if (!r)
+			*sb_flags = sb.flags;
+	}
 err:
 	dm_targets_free(cd, &dmdi);
 	if (reduced_device) {
@@ -519,4 +570,35 @@ err:
 		device_free(cd, reduced_device);
 	}
 	return r;
+}
+
+int INTEGRITY_format(struct crypt_device *cd,
+		     const struct crypt_params_integrity *params,
+		     struct volume_key *integrity_key,
+		     struct volume_key *journal_crypt_key,
+		     struct volume_key *journal_mac_key,
+		     uint64_t backing_device_sectors,
+		     uint32_t *sb_flags,
+		     bool integrity_inline)
+{
+	return integrity_format(cd, params, integrity_key, journal_crypt_key,
+			journal_mac_key, NULL, 0, backing_device_sectors,
+			sb_flags, integrity_inline);
+}
+
+int INTEGRITY_format_on_device(struct crypt_device *cd,
+		     const struct crypt_params_integrity *params,
+		     struct volume_key *integrity_key,
+		     struct volume_key *journal_crypt_key,
+		     struct volume_key *journal_mac_key,
+		     struct device *device,
+		     uint64_t device_offset_sectors,
+		     uint32_t *sb_flags)
+{
+	if (!device)
+		return -EINVAL;
+
+	return integrity_format(cd, params, integrity_key, journal_crypt_key,
+			journal_mac_key, device, device_offset_sectors, 0,
+			sb_flags, false);
 }

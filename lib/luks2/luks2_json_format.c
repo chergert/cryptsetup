@@ -7,6 +7,7 @@
  */
 
 #include "luks2_internal.h"
+#include "../hw_wrapped_key.h"
 #include <uuid/uuid.h>
 
 struct area {
@@ -201,7 +202,8 @@ int LUKS2_generate_hdr(
 	uint64_t keyslots_size_bytes,
 	uint64_t device_size_bytes,
 	uint32_t opal_segment_number,
-	uint32_t opal_key_size)
+	uint32_t opal_key_size,
+	bool hw_wrapped_key)
 {
 	json_object *jobj_segment, *jobj_keyslots, *jobj_segments, *jobj_config;
 	uuid_t partitionUuid;
@@ -303,6 +305,21 @@ int LUKS2_generate_hdr(
 	if (!jobj_segment) {
 		r = -EINVAL;
 		goto err;
+	}
+
+	if (hw_wrapped_key) {
+		json_object_object_add(jobj_segment, "key_type", json_object_new_string("hw-wrapped"));
+		if (integrity) {
+			json_object *jobj_integrity;
+
+			if (!json_object_object_get_ex(jobj_segment, "integrity", &jobj_integrity)) {
+				json_object_put(jobj_segment);
+				r = -EINVAL;
+				goto err;
+			}
+			json_object_object_add(jobj_integrity, "mode",
+				json_object_new_string(HW_WRAPPED_INTEGRITY_MODE));
+		}
 	}
 
 	if (json_object_object_add_by_uint(jobj_segments, 0, jobj_segment)) {

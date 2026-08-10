@@ -7,6 +7,7 @@
  */
 
 #include "luks2_internal.h"
+#include "../hw_wrapped_key.h"
 
 /* use only on already validated 'segments' object */
 uint64_t json_segments_get_minimal_offset(json_object *jobj_segments, unsigned blockwise)
@@ -115,6 +116,46 @@ const char *json_segment_get_cipher(json_object *jobj_segment)
 		return "null";
 
 	return json_object_get_string(jobj);
+}
+
+bool json_segment_is_hw_wrapped(json_object *jobj_segment)
+{
+	json_object *jobj;
+
+	if (!jobj_segment ||
+	    !json_object_object_get_ex(jobj_segment, "key_type", &jobj))
+		return false;
+
+	return json_object_is_type(jobj, json_type_string) &&
+	       !strcmp(json_object_get_string(jobj), "hw-wrapped");
+}
+
+bool json_segment_is_hw_wrapped_integrity(json_object *jobj_segment)
+{
+	json_object *integrity, *mode, *type, *journal_encryption,
+		*journal_integrity, *key_size;
+
+	if (!json_segment_is_hw_wrapped(jobj_segment) ||
+	    json_segment_get_sector_size(jobj_segment) != HW_WRAPPED_INTEGRITY_SECTOR_SIZE ||
+	    !json_object_object_get_ex(jobj_segment, "integrity", &integrity) ||
+	    !json_object_is_type(integrity, json_type_object) ||
+	    !json_object_object_get_ex(integrity, "mode", &mode) ||
+	    !json_object_object_get_ex(integrity, "type", &type) ||
+	    !json_object_object_get_ex(integrity, "journal_encryption", &journal_encryption) ||
+	    !json_object_object_get_ex(integrity, "journal_integrity", &journal_integrity) ||
+	    !json_object_object_get_ex(integrity, "key_size", &key_size))
+		return false;
+
+	return json_object_is_type(mode, json_type_string) &&
+	       json_object_is_type(type, json_type_string) &&
+	       json_object_is_type(journal_encryption, json_type_string) &&
+	       json_object_is_type(journal_integrity, json_type_string) &&
+	       json_object_is_type(key_size, json_type_int) &&
+	       !strcmp(json_object_get_string(mode), HW_WRAPPED_INTEGRITY_MODE) &&
+	       !strcmp(json_object_get_string(type), HW_WRAPPED_INTEGRITY_ALGORITHM) &&
+	       !strcmp(json_object_get_string(journal_encryption), "none") &&
+	       !strcmp(json_object_get_string(journal_integrity), "none") &&
+	       json_object_get_int64(key_size) == HW_WRAPPED_INTEGRITY_KEY_SIZE;
 }
 
 uint32_t json_segment_get_sector_size(json_object *jobj_segment)
@@ -438,6 +479,16 @@ bool LUKS2_segment_is_hw_opal_crypt(struct luks2_hdr *hdr, int segment)
 bool LUKS2_segment_is_hw_opal(struct luks2_hdr *hdr, int segment)
 {
 	return json_segment_is_hw_opal(LUKS2_get_segment_jobj(hdr, segment));
+}
+
+bool LUKS2_segment_is_hw_wrapped(struct luks2_hdr *hdr, int segment)
+{
+	return json_segment_is_hw_wrapped(LUKS2_get_segment_jobj(hdr, segment));
+}
+
+bool LUKS2_segment_is_hw_wrapped_integrity(struct luks2_hdr *hdr, int segment)
+{
+	return json_segment_is_hw_wrapped_integrity(LUKS2_get_segment_jobj(hdr, segment));
 }
 
 int LUKS2_get_opal_segment_number(struct luks2_hdr *hdr, int segment, uint32_t *ret_opal_segment_number)

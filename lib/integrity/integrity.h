@@ -73,6 +73,15 @@ int INTEGRITY_format(struct crypt_device *cd,
 		     uint32_t *sb_flags,
 		     bool integrity_inline);
 
+int INTEGRITY_format_on_device(struct crypt_device *cd,
+		     const struct crypt_params_integrity *params,
+		     struct volume_key *integrity_key,
+		     struct volume_key *journal_crypt_key,
+		     struct volume_key *journal_mac_key,
+		     struct device *device,
+		     uint64_t device_offset_sectors,
+		     uint32_t *sb_flags);
+
 int INTEGRITY_activate(struct crypt_device *cd,
 		       const char *name,
 		       const struct crypt_params_integrity *params,
@@ -86,6 +95,16 @@ int INTEGRITY_create_dmd_device(struct crypt_device *cd,
 		       struct volume_key *vk,
 		       struct volume_key *journal_crypt_key,
 		       struct volume_key *journal_mac_key,
+		       struct crypt_dm_active_device *dmd,
+		       uint32_t flags, uint32_t sb_flags);
+
+int INTEGRITY_create_dmd_device_on_device(struct crypt_device *cd,
+		       const struct crypt_params_integrity *params,
+		       struct volume_key *vk,
+		       struct volume_key *journal_crypt_key,
+		       struct volume_key *journal_mac_key,
+		       struct device *device,
+		       uint64_t device_offset_sectors,
 		       struct crypt_dm_active_device *dmd,
 		       uint32_t flags, uint32_t sb_flags);
 

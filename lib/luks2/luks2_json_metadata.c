@@ -10,6 +10,7 @@
 #include "luks2_internal.h"
 #include "luks2/hw_opal/hw_opal.h"
 #include "../integrity/integrity.h"
+#include "../hw_wrapped_key.h"
 #include <ctype.h>
 #include <uuid/uuid.h>
 
@@ -529,12 +530,14 @@ static int hdr_validate_crypt_segment(struct crypt_device *cd, json_object *jobj
 				      uint64_t size)
 {
 	int r;
-	json_object *jobj_ivoffset, *jobj_sector_size, *jobj_integrity;
+	json_object *jobj_ivoffset, *jobj_sector_size, *jobj_integrity, *jobj_integrity_mode,
+		*jobj_key_type,
+		*jobj_encryption;
 	uint32_t sector_size;
 	uint64_t ivoffset;
 
 	if (!(jobj_ivoffset = json_contains_string(cd, jobj, key, "Segment", "iv_tweak")) ||
-	    !json_contains_string(cd, jobj, key, "Segment", "encryption") ||
+	    !(jobj_encryption = json_contains_string(cd, jobj, key, "Segment", "encryption")) ||
 	    !(jobj_sector_size = json_contains(cd, jobj, key, "Segment", "sector_size", json_type_int)))
 		return 1;
 
@@ -545,6 +548,20 @@ static int hdr_validate_crypt_segment(struct crypt_device *cd, json_object *jobj
 		    !json_contains_string(cd, jobj_integrity, key, "Segment integrity", "journal_encryption") ||
 		    !json_contains_string(cd, jobj_integrity, key, "Segment integrity", "journal_integrity"))
 			return 1;
+
+		if (json_object_object_get_ex(jobj_integrity, "mode", &jobj_integrity_mode) &&
+		    (!json_object_is_type(jobj_integrity_mode, json_type_string) ||
+		     !json_segment_is_hw_wrapped_integrity(jobj))) {
+			log_dbg(cd, "Unsupported internal integrity segment parameters.");
+			return 1;
+		}
+	}
+
+	if (json_object_object_get_ex(jobj, "key_type", &jobj_key_type) &&
+	    (!json_object_is_type(jobj_key_type, json_type_string) ||
+	     strcmp(json_object_get_string(jobj_key_type), "hw-wrapped"))) {
+		log_dbg(cd, "Illegal crypt segment key type.");
+		return 1;
 	}
 
 	/* enforce uint32_t type */
@@ -557,6 +574,15 @@ static int hdr_validate_crypt_segment(struct crypt_device *cd, json_object *jobj
 	sector_size = crypt_jobj_get_uint32(jobj_sector_size);
 	if (!sector_size || MISALIGNED_512(sector_size)) {
 		log_dbg(cd, "Illegal sector size: %" PRIu32, sector_size);
+		return 1;
+	}
+
+	if (json_object_object_get_ex(jobj, "key_type", &jobj_key_type) &&
+	    ((json_object_object_get_ex(jobj, "integrity", &jobj_integrity) &&
+	      !json_segment_is_hw_wrapped_integrity(jobj)) ||
+	     strcmp(json_object_get_string(jobj_encryption), "aes-xts-plain64") ||
+	     sector_size > 4096 || NOTPOW2(sector_size))) {
+		log_dbg(cd, "Unsupported hardware-wrapped crypt segment parameters.");
 		return 1;
 	}
 
@@ -636,6 +662,16 @@ static int reqs_opal(uint32_t reqs)
 static int reqs_inline_hw_tags(uint32_t reqs)
 {
 	return reqs & CRYPT_REQUIREMENT_INLINE_HW_TAGS;
+}
+
+static int reqs_hw_wrapped_key(uint32_t reqs)
+{
+	return reqs & CRYPT_REQUIREMENT_HW_WRAPPED_KEY;
+}
+
+static int reqs_hw_wrapped_key_integrity(uint32_t reqs)
+{
+	return reqs & CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY;
 }
 
 /*
@@ -1101,6 +1137,37 @@ static int hdr_validate_requirements(struct crypt_device *cd, json_object *hdr_j
 	return 0;
 }
 
+static int hdr_validate_hw_wrapped_requirement(struct crypt_device *cd, json_object *hdr_jobj)
+{
+	uint32_t reqs;
+	struct luks2_hdr dummy = { .jobj = hdr_jobj };
+
+	LUKS2_config_get_requirements(cd, &dummy, &reqs);
+	if (!!(reqs & CRYPT_REQUIREMENT_HW_WRAPPED_KEY) !=
+	    LUKS2_segment_is_hw_wrapped(&dummy, CRYPT_DEFAULT_SEGMENT)) {
+		log_dbg(cd, "Hardware-wrapped key requirement and segment do not match.");
+		return 1;
+	}
+
+	return 0;
+}
+
+static int hdr_validate_hw_wrapped_integrity_requirement(struct crypt_device *cd,
+						  json_object *hdr_jobj)
+{
+	uint32_t reqs;
+	struct luks2_hdr dummy = { .jobj = hdr_jobj };
+
+	LUKS2_config_get_requirements(cd, &dummy, &reqs);
+	if (!!(reqs & CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY) !=
+	    LUKS2_segment_is_hw_wrapped_integrity(&dummy, CRYPT_DEFAULT_SEGMENT)) {
+		log_dbg(cd, "Hardware-wrapped integrity requirement and segment do not match.");
+		return 1;
+	}
+
+	return 0;
+}
+
 int LUKS2_hdr_validate(struct crypt_device *cd, json_object *hdr_jobj, uint64_t json_size)
 {
 	struct {
@@ -1110,6 +1177,8 @@ int LUKS2_hdr_validate(struct crypt_device *cd, json_object *hdr_jobj, uint64_t 
 		{ hdr_validate_tokens   },
 		{ hdr_validate_digests  },
 		{ hdr_validate_segments },
+		{ hdr_validate_hw_wrapped_requirement },
+		{ hdr_validate_hw_wrapped_integrity_requirement },
 		{ hdr_validate_keyslots },
 		{ hdr_validate_config   },
 		{ hdr_validate_areas    },
@@ -1431,7 +1500,9 @@ int LUKS2_hdr_restore(struct crypt_device *cd, struct luks2_hdr *hdr,
 
 	/* do not allow header restore from backup with unmet requirements */
 	if (LUKS2_unmet_requirements(cd, &hdr_file,
-	    CRYPT_REQUIREMENT_ONLINE_REENCRYPT | CRYPT_REQUIREMENT_INLINE_HW_TAGS, 1)) {
+	    CRYPT_REQUIREMENT_ONLINE_REENCRYPT | CRYPT_REQUIREMENT_INLINE_HW_TAGS |
+	    CRYPT_REQUIREMENT_HW_WRAPPED_KEY |
+	    CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY, 1)) {
 		log_err(cd, _("Forbidden LUKS2 requirements detected in backup %s."),
 			backup_file);
 		r = -ETXTBSY;
@@ -1647,6 +1718,8 @@ static const struct requirement_flag requirements_flags[] = {
 	{ CRYPT_REQUIREMENT_ONLINE_REENCRYPT, 3, "online-reencrypt-v3" },
 	{ CRYPT_REQUIREMENT_ONLINE_REENCRYPT, 1, "online-reencrypt" },
 	{ CRYPT_REQUIREMENT_INLINE_HW_TAGS,   1, "inline-hw-tags" },
+	{ CRYPT_REQUIREMENT_HW_WRAPPED_KEY,   1, "hw-wrapped-key" },
+	{ CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY, 1, "hw-wrapped-key-integrity" },
 	{ CRYPT_REQUIREMENT_OPAL,	      2, "opal-v2" },
 	{ CRYPT_REQUIREMENT_OPAL,	      1, "opal" },
 	{ 0, 0, NULL }
@@ -2139,6 +2212,9 @@ static void hdr_dump_segments(struct crypt_device *cd, json_object *hdr_jobj)
 		if (json_object_object_get_ex(jobj_segment, "sector_size", &jobj1))
 			log_std(cd, "\tsector: %" PRIu32 " [bytes]\n", crypt_jobj_get_uint32(jobj1));
 
+		if (json_object_object_get_ex(jobj_segment, "key_type", &jobj1))
+			log_std(cd, "\tkey type: %s\n", json_object_get_string(jobj1));
+
 		if (json_object_object_get_ex(jobj_segment, "integrity", &jobj1) &&
 		    json_object_object_get_ex(jobj1, "type", &jobj2))
 			log_std(cd, "\tintegrity: %s\n", json_object_get_string(jobj2));
@@ -2411,6 +2487,9 @@ static int LUKS2_integrity_compatible(struct luks2_hdr *hdr)
 
 	if (!json_object_object_get_ex(jobj2, "integrity", &jobj3))
 		return 0;
+
+	if (json_segment_is_hw_wrapped_integrity(jobj2))
+		return 1;
 
 	if (!json_object_object_get_ex(jobj3, "journal_encryption", &jobj4) ||
 	    !(str = json_object_get_string(jobj4)) ||
@@ -2692,22 +2771,32 @@ int LUKS2_activate(struct crypt_device *cd,
 	const char *name,
 	struct volume_key *crypt_key,
 	struct volume_key *opal_key,
+	struct volume_key *integrity_key,
 	uint32_t flags)
 {
 	int r;
 	bool dynamic, read_lock, write_lock, opal_lock_on_error = false;
 	uint32_t opal_segment_number, req_flags;
 	uint64_t range_offset_sectors, range_length_sectors, device_length_bytes;
+	uint64_t expected_data_sectors = 0;
 	struct luks2_hdr *hdr = crypt_get_hdr(cd, CRYPT_LUKS2);
 	struct crypt_dm_active_device dmdi = {}, dmd = {
 		.uuid   = crypt_get_uuid(cd)
 	};
 	struct crypt_lock_handle *opal_lh = NULL;
+	struct crypt_params_integrity integrity_params = {};
+	bool hw_wrapped_integrity = LUKS2_segment_is_hw_wrapped_integrity(hdr,
+								 CRYPT_DEFAULT_SEGMENT);
 
 	/* do not allow activation when particular requirements detected */
 	if ((r = LUKS2_unmet_requirements(cd, hdr,
-	     CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_INLINE_HW_TAGS, 0)))
+	     CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_INLINE_HW_TAGS |
+	     CRYPT_REQUIREMENT_HW_WRAPPED_KEY |
+	     CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY, 0)))
 		return r;
+
+	if (hw_wrapped_integrity && hw_wrapped_integrity_check_dm_support(cd) < 0)
+		return -ENOTSUP;
 
 	/* Check that cipher is in compatible format */
 	if (!crypt_get_cipher(cd)) {
@@ -2725,6 +2814,10 @@ int LUKS2_activate(struct crypt_device *cd,
 
 	if (!dynamic)
 		dmd.size = device_length_bytes / SECTOR_SIZE;
+	if (hw_wrapped_integrity) {
+		expected_data_sectors = dmd.size;
+		dmd.size = 0;
+	}
 
 	if (opal_key) {
 		r = crypt_opal_supported(cd, crypt_data_device(cd));
@@ -2772,7 +2865,21 @@ int LUKS2_activate(struct crypt_device *cd,
 			goto out;
 	}
 
-	if (LUKS2_segment_is_type(hdr, CRYPT_DEFAULT_SEGMENT, "crypt") ||
+	if (LUKS2_segment_is_hw_wrapped(hdr, CRYPT_DEFAULT_SEGMENT)) {
+		if (strcmp(crypt_get_cipher_spec(cd), "aes-xts-plain64") ||
+		    (!!crypt_get_integrity(cd) != hw_wrapped_integrity) ||
+		    !crypt_key ||
+		    crypt_volume_key_get_type(crypt_key) != VOLUME_KEY_HW_WRAPPED_EPHEMERAL ||
+		    (hw_wrapped_integrity && (!integrity_key ||
+		     crypt_volume_key_length(integrity_key) != HW_WRAPPED_INTEGRITY_KEY_SIZE)))
+			r = -EINVAL;
+		else
+			r = dm_inlinecrypt_target_set(&dmd.segment, 0,
+					dmd.size, crypt_data_device(cd),
+					crypt_key, crypt_get_cipher_spec(cd),
+					crypt_get_iv_offset(cd), crypt_get_data_offset(cd),
+					crypt_get_sector_size(cd));
+	} else if (LUKS2_segment_is_type(hdr, CRYPT_DEFAULT_SEGMENT, "crypt") ||
 	    LUKS2_segment_is_type(hdr, CRYPT_DEFAULT_SEGMENT, "hw-opal-crypt")) {
 		r = dm_crypt_target_set(&dmd.segment, 0,
 					dmd.size, crypt_data_device(cd),
@@ -2808,13 +2915,23 @@ int LUKS2_activate(struct crypt_device *cd,
 			goto out;
 		}
 
-		if (dmd.flags & CRYPT_ACTIVATE_ALLOW_DISCARDS) {
+		if ((dmd.flags & CRYPT_ACTIVATE_ALLOW_DISCARDS) && !hw_wrapped_integrity) {
 			log_err(cd, _("Discard/TRIM is not supported."));
 			r = -EINVAL;
 			goto out;
 		}
 
-		r = INTEGRITY_create_dmd_device(cd, NULL, NULL, NULL, NULL, &dmdi, dmd.flags, 0);
+		if (hw_wrapped_integrity) {
+			hw_wrapped_integrity_params_init(&integrity_params);
+			r = create_or_reload_device_with_upper_integrity(cd, name,
+					opal_key ? CRYPT_LUKS2_HW_OPAL : CRYPT_LUKS2,
+					&dmd, &integrity_params, integrity_key,
+					expected_data_sectors);
+			goto devices_done;
+		}
+
+		r = INTEGRITY_create_dmd_device(cd, NULL, NULL, NULL, NULL,
+				&dmdi, dmd.flags, 0);
 		if (r)
 			goto out;
 
@@ -2838,6 +2955,7 @@ int LUKS2_activate(struct crypt_device *cd,
 					    opal_key ? CRYPT_LUKS2_HW_OPAL : CRYPT_LUKS2,
 					    &dmd);
 
+devices_done:
 	dm_targets_free(cd, &dmd);
 	dm_targets_free(cd, &dmdi);
 out:
@@ -2948,7 +3066,7 @@ int LUKS2_deactivate(struct crypt_device *cd, const char *name, struct luks2_hdr
 	if (!r) {
 		tgt = &dmdc.segment;
 		while (tgt) {
-			if (tgt->type == DM_CRYPT)
+			if (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT)
 				crypt_volume_key_drop_kernel_key(cd, tgt->u.crypt.vk);
 			tgt = tgt->next;
 		}
@@ -2995,7 +3113,7 @@ int LUKS2_deactivate(struct crypt_device *cd, const char *name, struct luks2_hdr
 			if (!r) {
 				tgt = &dmdc.segment;
 				while (tgt) {
-					if (tgt->type == DM_CRYPT)
+					if (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT)
 						crypt_volume_key_drop_kernel_key(cd, tgt->u.crypt.vk);
 					tgt = tgt->next;
 				}
@@ -3070,6 +3188,10 @@ int LUKS2_unmet_requirements(struct crypt_device *cd, struct luks2_hdr *hdr, uin
 		log_err(cd, _("Operation incompatible with device using OPAL. Aborting."));
 	if (reqs_inline_hw_tags(reqs) && !quiet)
 		log_err(cd, _("Operation incompatible with device using inline HW tags. Aborting."));
+	if (reqs_hw_wrapped_key(reqs) && !quiet)
+		log_err(cd, _("Operation incompatible with device using a hardware-wrapped key. Aborting."));
+	if (reqs_hw_wrapped_key_integrity(reqs) && !quiet)
+		log_err(cd, _("Operation incompatible with device using hardware-wrapped integrity. Aborting."));
 
 	/* any remaining unmasked requirement fails the check */
 	return reqs ? -EINVAL : 0;

@@ -16,6 +16,7 @@
 #include <sys/utsname.h>
 #endif
 #include <errno.h>
+#include <uuid/uuid.h>
 
 #include "libcryptsetup.h"
 #include "luks1/luks.h"
@@ -30,9 +31,12 @@
 #include "internal.h"
 #include "keyslot_context.h"
 #include "luks2/hw_opal/hw_opal.h"
+#include "hw_wrapped_key.h"
 
 #define CRYPT_CD_UNRESTRICTED	(1 << 0)
 #define CRYPT_CD_QUIET		(1 << 1)
+
+static int kernel_keyring_support(void);
 
 struct crypt_device {
 	char *type;
@@ -423,7 +427,9 @@ static int onlyLUKSnoRequirements(struct crypt_device *cd)
 
 static int onlyLUKS(struct crypt_device *cd)
 {
-	return _onlyLUKS(cd, 0, CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_INLINE_HW_TAGS);
+	return _onlyLUKS(cd, 0, CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_INLINE_HW_TAGS |
+		CRYPT_REQUIREMENT_HW_WRAPPED_KEY |
+		CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY);
 }
 
 static int _onlyLUKS2(struct crypt_device *cd, uint32_t cdflags, uint32_t mask)
@@ -456,7 +462,9 @@ static int onlyLUKS2unrestricted(struct crypt_device *cd)
 /* Internal only */
 int onlyLUKS2(struct crypt_device *cd)
 {
-	return _onlyLUKS2(cd, 0, CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_INLINE_HW_TAGS);
+	return _onlyLUKS2(cd, 0, CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_INLINE_HW_TAGS |
+		CRYPT_REQUIREMENT_HW_WRAPPED_KEY |
+		CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY);
 }
 
 /* Internal only */
@@ -1180,7 +1188,8 @@ static int _init_by_name_crypt_none(struct crypt_device *cd)
 			DM_ACTIVE_CRYPT_KEYSIZE, &dmd);
 	if (r < 0)
 		return r;
-	if (!single_segment(&dmd) || tgt->type != DM_CRYPT)
+	if (!single_segment(&dmd) ||
+	    (tgt->type != DM_CRYPT && tgt->type != DM_INLINECRYPT))
 		r = -EINVAL;
 	if (r >= 0)
 		r = crypt_parse_name_and_mode(tgt->u.crypt.cipher,
@@ -1228,7 +1237,7 @@ static const char *LUKS_UUID(struct crypt_device *cd)
 
 static int _init_by_name_crypt(struct crypt_device *cd, const char *name)
 {
-	bool found = false;
+	bool found = false, upper_integrity;
 	char **dep, *cipher_spec = NULL, cipher[MAX_CIPHER_LEN], cipher_mode[MAX_CIPHER_LEN];
 	char deps_uuid_prefix[40], *deps[MAX_DM_DEPS+1] = {};
 	const char *dev;
@@ -1236,22 +1245,44 @@ static int _init_by_name_crypt(struct crypt_device *cd, const char *name)
 	int key_nums, r;
 	struct crypt_dm_active_device dmd, dmdi = {}, dmdep = {};
 	struct dm_target *tgt = &dmd.segment, *tgti = &dmdi.segment;
+	struct dm_target *crypt_tgt = tgt;
 
 	r = dm_query_device(cd, name,
 			DM_ACTIVE_DEVICE |
 			DM_ACTIVE_UUID |
 			DM_ACTIVE_CRYPT_CIPHER |
-			DM_ACTIVE_CRYPT_KEYSIZE, &dmd);
+			DM_ACTIVE_CRYPT_KEYSIZE |
+			DM_ACTIVE_INTEGRITY_PARAMS, &dmd);
 	if (r < 0)
 		return r;
 
-	if (tgt->type != DM_CRYPT && tgt->type != DM_LINEAR) {
+	if (tgt->type != DM_CRYPT && tgt->type != DM_INLINECRYPT &&
+	    tgt->type != DM_INTEGRITY && tgt->type != DM_LINEAR) {
 		log_dbg(cd, "Unsupported device table detected in %s.", name);
 		r = -EINVAL;
 		goto out;
 	}
 
 	r = -EINVAL;
+	upper_integrity = tgt->type == DM_INTEGRITY;
+	if (upper_integrity) {
+		iname = dm_get_active_iname(cd, name);
+		if (!iname)
+			goto out;
+		r = dm_query_device(cd, iname, DM_ACTIVE_DEVICE | DM_ACTIVE_UUID |
+				DM_ACTIVE_CRYPT_CIPHER | DM_ACTIVE_CRYPT_KEYSIZE,
+				&dmdi);
+		free(iname);
+		iname = NULL;
+		if (r < 0 || !single_segment(&dmdi) || tgti->type != DM_INLINECRYPT) {
+			r = -EINVAL;
+			goto out;
+		}
+		crypt_tgt = tgti;
+		device_free(cd, cd->device);
+		MOVE_REF(cd->device, tgti->data_device);
+		found = true;
+	}
 
 	if (dmd.uuid) {
 		r = snprintf(deps_uuid_prefix, sizeof(deps_uuid_prefix), CRYPT_SUBDEV "-%.32s", dmd.uuid + 6);
@@ -1265,11 +1296,11 @@ static int _init_by_name_crypt(struct crypt_device *cd, const char *name)
 			goto out;
 	}
 
-	r = crypt_parse_name_and_mode(tgt->type == DM_LINEAR ? "null" : tgt->u.crypt.cipher, cipher,
+	r = crypt_parse_name_and_mode(crypt_tgt->type == DM_LINEAR ? "null" : crypt_tgt->u.crypt.cipher, cipher,
 				      &key_nums, cipher_mode);
 	if (r < 0) {
 		/* Allow crypt null context with unknown cipher string */
-		if (tgt->type == DM_CRYPT && !tgt->u.crypt.integrity) {
+		if (crypt_tgt->type == DM_CRYPT && !crypt_tgt->u.crypt.integrity) {
 			crypt_set_null_type(cd);
 			r = 0;
 			goto out;
@@ -1329,7 +1360,7 @@ static int _init_by_name_crypt(struct crypt_device *cd, const char *name)
 		goto out;
 	}
 
-	tgt = &dmd.segment;
+	tgt = crypt_tgt;
 	r = 0;
 
 	if (isPLAIN(cd->type) && single_segment(&dmd) && tgt->type == DM_CRYPT) {
@@ -1371,6 +1402,18 @@ static int _init_by_name_crypt(struct crypt_device *cd, const char *name)
 				r = 0;
 				goto out;
 			}
+			if ((tgt->type == DM_INLINECRYPT) !=
+			    (isLUKS2(cd->type) &&
+			     LUKS2_segment_is_hw_wrapped(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT)) ||
+			    upper_integrity !=
+			    (isLUKS2(cd->type) &&
+			     LUKS2_segment_is_hw_wrapped_integrity(&cd->u.luks2.hdr,
+							 CRYPT_DEFAULT_SEGMENT))) {
+				log_dbg(cd, "LUKS2 stack does not match active device targets.");
+				crypt_free_type(cd, NULL);
+				r = 0;
+				goto out;
+			}
 			/* check whether UUIDs match each other */
 			r = dm_uuid_cmp(dmd.uuid, LUKS_UUID(cd));
 			if (r < 0) {
@@ -1408,6 +1451,7 @@ out:
 	dm_targets_free(cd, &dmdi);
 	dm_targets_free(cd, &dmdep);
 	free(CONST_CAST(void*)dmd.uuid);
+	free(CONST_CAST(void*)dmdi.uuid);
 	free(cipher_spec);
 	dep = deps;
 	while (*dep)
@@ -1596,7 +1640,8 @@ int crypt_init_by_name_and_header(struct crypt_device **cd,
 
 	/* Try to initialize basic parameters from active device */
 
-	if (tgt->type == DM_CRYPT || tgt->type == DM_LINEAR)
+	if (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT || tgt->type == DM_LINEAR ||
+	    (tgt->type == DM_INTEGRITY && type && !strcmp(type, CRYPT_LUKS2)))
 		r = _init_by_name_crypt(*cd, name);
 	else if (tgt->type == DM_VERITY)
 		r = _init_by_name_verity(*cd, name);
@@ -1916,7 +1961,7 @@ static int LUKS2_check_encryption_params(struct crypt_device *cd,
 
 static int LUKS2_check_encryption_sector(struct crypt_device *cd, uint64_t device_size_bytes,
 		uint64_t data_offset_bytes, uint32_t sector_size, bool modify_sector_size,
-		bool verify_data_area_alignment, uint32_t *ret_sector_size)
+		bool verify_data_area_alignment, bool hw_wrapped_key, uint32_t *ret_sector_size)
 {
 	uint64_t dmc_flags;
 
@@ -1928,8 +1973,10 @@ static int LUKS2_check_encryption_sector(struct crypt_device *cd, uint64_t devic
 		return -EINVAL;
 	}
 
-	if (sector_size != SECTOR_SIZE && !dm_flags(cd, DM_CRYPT, &dmc_flags) &&
-	    !(dmc_flags & DM_SECTOR_SIZE_SUPPORTED)) {
+	if (sector_size != SECTOR_SIZE &&
+	    (dm_flags(cd, hw_wrapped_key ? DM_INLINECRYPT : DM_CRYPT, &dmc_flags) ||
+	     (hw_wrapped_key ? !(dmc_flags & DM_INLINECRYPT_SUPPORTED) :
+			       !(dmc_flags & DM_SECTOR_SIZE_SUPPORTED)))) {
 		if (modify_sector_size) {
 			log_dbg(cd, "dm-crypt does not support encryption sector size option. Reverting to 512 bytes.");
 			sector_size = SECTOR_SIZE;
@@ -1962,6 +2009,92 @@ static int LUKS2_check_encryption_sector(struct crypt_device *cd, uint64_t devic
 	return 0;
 }
 
+static int format_luks2_hw_wrapped_integrity(struct crypt_device *cd,
+			const struct crypt_params_integrity *params,
+			struct volume_key *integrity_key)
+{
+	char name[70], path[PATH_MAX];
+	struct crypt_dm_active_device dmd = {
+		.flags = CRYPT_ACTIVATE_PRIVATE,
+	};
+	struct volume_key *runtime_key = NULL;
+	struct device *inline_device = NULL;
+	uuid_t uuid_bin;
+	char uuid[37];
+	bool created = false;
+	int r;
+
+	log_dbg(cd, "Formatting hardware-wrapped dm-integrity helper device.");
+
+	uuid_generate(uuid_bin);
+	uuid_unparse(uuid_bin, uuid);
+	r = snprintf(name, sizeof(name), "temporary-cryptsetup-inline-%s", uuid);
+	if (r < 0 || (size_t)r >= sizeof(name))
+		return -EINVAL;
+	r = snprintf(path, sizeof(path), "%s/%s", dm_get_dir(), name);
+	if (r < 0 || (size_t)r >= sizeof(path))
+		return -EINVAL;
+
+	r = hw_wrapped_key_prepare(cd, cd->volume_key, &runtime_key);
+	if (r < 0) {
+		log_dbg(cd, "Preparing the hardware-wrapped dm-inlinecrypt key failed with %d.", r);
+		goto out;
+	}
+
+	r = dm_inlinecrypt_target_set(&dmd.segment, 0, 0,
+			crypt_data_device(cd), runtime_key,
+			crypt_get_cipher_spec(cd), crypt_get_iv_offset(cd),
+			crypt_get_data_offset(cd), crypt_get_sector_size(cd));
+	if (r < 0) {
+		log_dbg(cd, "Configuring the temporary dm-inlinecrypt target failed with %d.", r);
+		goto out;
+	}
+
+	r = device_block_adjust(cd, crypt_data_device(cd), DEV_EXCL,
+			crypt_get_data_offset(cd), &dmd.size, &dmd.flags);
+	if (r < 0) {
+		log_dbg(cd, "Sizing the temporary dm-inlinecrypt target failed with %d.", r);
+		goto out;
+	}
+	dmd.segment.size = dmd.size;
+
+	r = dm_create_device(cd, name, CRYPT_SUBDEV, &dmd);
+	if (r < 0) {
+		log_dbg(cd, "Creating the temporary dm-inlinecrypt target failed with %d.", r);
+		goto out;
+	}
+	created = true;
+
+	r = device_alloc(cd, &inline_device, path);
+	if (r < 0) {
+		log_dbg(cd, "Opening the temporary dm-inlinecrypt target failed with %d.", r);
+		goto out;
+	}
+
+	r = crypt_wipe_device(cd, inline_device, CRYPT_WIPE_ZERO, 0,
+			8 * SECTOR_SIZE, 8 * SECTOR_SIZE, NULL, NULL);
+	if (r < 0) {
+		log_dbg(cd, "Wiping the temporary dm-inlinecrypt target failed with %d.", r);
+		goto out;
+	}
+
+	r = INTEGRITY_format_on_device(cd, params, integrity_key, NULL, NULL,
+			inline_device, 0, NULL);
+	if (r < 0)
+		log_dbg(cd, "Formatting dm-integrity over dm-inlinecrypt failed with %d.", r);
+out:
+	device_free(cd, inline_device);
+	if (created) {
+		int rr = dm_remove_device(cd, name, CRYPT_DEACTIVATE_FORCE);
+
+		if (!r && rr < 0)
+			r = rr;
+	}
+	dm_targets_free(cd, &dmd);
+	crypt_free_volume_key(runtime_key);
+	return r;
+}
+
 static int _crypt_format_luks2(struct crypt_device *cd,
 			       const char *cipher,
 			       const char *cipher_mode,
@@ -1969,7 +2102,8 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 			       const char *volume_key,
 			       size_t volume_key_size,
 			       struct crypt_params_luks2 *params,
-			       bool sector_size_autodetect, bool integrity_inline)
+			       bool sector_size_autodetect, bool integrity_inline,
+			       bool hw_wrapped_key)
 {
 	int r;
 	unsigned long required_alignment = DEFAULT_DISK_ALIGNMENT;
@@ -1979,6 +2113,7 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 	const char *integrity = params ? params->integrity : NULL;
 	size_t integrity_key_size = 0; /* only for independent, separate key in HMAC */
 	struct volume_key *integrity_key = NULL;
+	bool hw_wrapped_integrity = false;
 	uint64_t data_offset_bytes, dev_size, metadata_size_bytes, keyslots_size_bytes;
 
 	cd->u.luks2.hdr.jobj = NULL;
@@ -2035,8 +2170,8 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 		return -ENOMEM;
 
 	if (volume_key)
-		cd->volume_key = crypt_alloc_volume_key(volume_key_size,
-						      volume_key);
+		cd->volume_key = crypt_alloc_volume_key_typed(volume_key_size, volume_key,
+				hw_wrapped_key ? VOLUME_KEY_HW_WRAPPED_LONG_TERM : VOLUME_KEY_RAW);
 	else
 		cd->volume_key = crypt_generate_volume_key(cd, volume_key_size, KEY_QUALITY_KEY);
 
@@ -2066,8 +2201,37 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 	if (params && params->integrity_params && params->integrity_params->integrity_key_size)
 		integrity_key_size = params->integrity_params->integrity_key_size;
 
-	r = LUKS2_check_encryption_params(cd, cipher, cipher_mode, integrity, integrity_key_size,
-					  volume_key_size, params, &integrity, &integrity_key_size);
+	if (hw_wrapped_key) {
+		struct volume_key *eph_key = NULL;
+		uint64_t inlinecrypt_flags;
+
+		if (strcmp(cipher, "aes") || strcmp(cipher_mode, "xts-plain64")) {
+			r = -ENOTSUP;
+			goto out;
+		}
+		if (integrity) {
+			hw_wrapped_integrity = hw_wrapped_integrity_params_valid(params);
+			if (!hw_wrapped_integrity) {
+				r = -ENOTSUP;
+				goto out;
+			}
+			integrity_key_size = HW_WRAPPED_INTEGRITY_KEY_SIZE;
+			if (hw_wrapped_integrity_check_dm_support(cd) < 0) {
+				r = -ENOTSUP;
+				goto out;
+			}
+		}
+		if (dm_flags(cd, DM_INLINECRYPT, &inlinecrypt_flags) ||
+		    !(inlinecrypt_flags & DM_INLINECRYPT_SUPPORTED)) {
+			r = -ENOTSUP;
+			goto out;
+		}
+
+		r = hw_wrapped_key_prepare(cd, cd->volume_key, &eph_key);
+		crypt_free_volume_key(eph_key);
+	} else
+		r = LUKS2_check_encryption_params(cd, cipher, cipher_mode, integrity, integrity_key_size,
+						  volume_key_size, params, &integrity, &integrity_key_size);
 	if (r < 0)
 		goto out;
 
@@ -2081,8 +2245,9 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 		goto out;
 
 	r = LUKS2_check_encryption_sector(cd, dev_size, data_offset_bytes, sector_size,
-					  sector_size_autodetect, integrity == NULL,
-					  &sector_size);
+					  sector_size_autodetect,
+					  integrity == NULL || hw_wrapped_integrity,
+					  hw_wrapped_key, &sector_size);
 	if (r < 0)
 		goto out;
 
@@ -2102,7 +2267,7 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 			       sector_size,
 			       data_offset_bytes,
 			       metadata_size_bytes, keyslots_size_bytes,
-			       0, 0, 0);
+			       0, 0, 0, hw_wrapped_key);
 	if (r < 0)
 		goto out;
 
@@ -2112,6 +2277,22 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 			CRYPT_REQUIREMENT_INLINE_HW_TAGS, 1, false);
 		if (r < 0)
 			goto out;
+	}
+
+	if (hw_wrapped_key) {
+		log_dbg(cd, "Adding LUKS2 hardware-wrapped key requirement flag.");
+		r = LUKS2_config_set_requirement_version(cd, &cd->u.luks2.hdr,
+			CRYPT_REQUIREMENT_HW_WRAPPED_KEY, 1, false);
+		if (r < 0)
+			goto out;
+
+		if (hw_wrapped_integrity) {
+			log_dbg(cd, "Adding LUKS2 hardware-wrapped integrity requirement flag.");
+			r = LUKS2_config_set_requirement_version(cd, &cd->u.luks2.hdr,
+				CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY, 1, false);
+			if (r < 0)
+				goto out;
+		}
 	}
 
 	if (params && (params->label || params->subsystem)) {
@@ -2133,7 +2314,7 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 	}
 
 	/* Wipe integrity superblock and create integrity superblock */
-	if (crypt_get_integrity_tag_size(cd)) {
+	if (crypt_get_integrity_tag_size(cd) && !hw_wrapped_integrity) {
 		r = crypt_wipe_device(cd, crypt_data_device(cd), CRYPT_WIPE_ZERO,
 				      crypt_get_data_offset(cd) * SECTOR_SIZE,
 				      8 * SECTOR_SIZE, 8 * SECTOR_SIZE, NULL, NULL);
@@ -2155,7 +2336,14 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 
 	/* Format underlying virtual dm-integrity device */
 	if (!integrity_inline && crypt_get_integrity_tag_size(cd)) {
-		if (integrity_key_size) {
+		if (hw_wrapped_integrity) {
+			r = hw_wrapped_key_derive_integrity_key(cd, cd->volume_key,
+							LUKS_UUID(cd), &integrity_key);
+			if (r < 0)
+				goto out;
+			r = format_luks2_hw_wrapped_integrity(cd,
+					params->integrity_params, integrity_key);
+		} else if (integrity_key_size) {
 			integrity_key = crypt_alloc_volume_key(integrity_key_size,
 					crypt_volume_key_get_key(cd->volume_key) + volume_key_size - integrity_key_size);
 			if (!integrity_key) {
@@ -2163,12 +2351,14 @@ static int _crypt_format_luks2(struct crypt_device *cd,
 				goto out;
 			}
 		}
-		r = INTEGRITY_format(cd, params ? params->integrity_params : NULL,
-				     integrity_key, NULL, NULL, 0, NULL, false);
+		if (!hw_wrapped_integrity)
+			r = INTEGRITY_format(cd, params ? params->integrity_params : NULL,
+					     integrity_key, NULL, NULL, 0, NULL, false);
 		if (r)
 			log_err(cd, _("Cannot format integrity for device %s."),
 				data_device_path(cd));
 		crypt_free_volume_key(integrity_key);
+		integrity_key = NULL;
 	}
 
 	if (r < 0)
@@ -2512,7 +2702,7 @@ int crypt_format_luks2_opal(struct crypt_device *cd,
 	if (cipher) {
 		r = LUKS2_check_encryption_sector(cd, range_size_bytes, data_offset_bytes, sector_size,
 						  sector_size_autodetect, integrity == NULL,
-						  &sector_size);
+						  false, &sector_size);
 		if (r < 0)
 			goto out;
 
@@ -2535,7 +2725,8 @@ int crypt_format_luks2_opal(struct crypt_device *cd,
 			       metadata_size_bytes, keyslots_size_bytes,
 			       range_size_bytes,
 			       opal_segment_number,
-			       opal_params->user_key_size);
+			       opal_params->user_key_size,
+			       false);
 	if (r < 0)
 		goto out;
 
@@ -3142,7 +3333,7 @@ int crypt_format_inline(struct crypt_device *cd,
 		r = _crypt_format_integrity(cd, uuid, params, volume_key, volume_key_size, true);
 	else if (isLUKS2(type))
 		r = _crypt_format_luks2(cd, cipher, cipher_mode,
-					uuid, volume_key, volume_key_size, params, false, true);
+					uuid, volume_key, volume_key_size, params, false, true, false);
 	else
 		r = -EINVAL;
 
@@ -3191,7 +3382,8 @@ static int _crypt_format(struct crypt_device *cd,
 					uuid, volume_key, volume_key_size, params);
 	else if (isLUKS2(type))
 		r = _crypt_format_luks2(cd, cipher, cipher_mode,
-					uuid, volume_key, volume_key_size, params, sector_size_autodetect, false);
+					uuid, volume_key, volume_key_size, params,
+					sector_size_autodetect, false, false);
 	else if (isLOOPAES(type))
 		r = _crypt_format_loopaes(cd, cipher, uuid, volume_key_size, params);
 	else if (isVERITY(type))
@@ -3239,6 +3431,123 @@ CRYPT_SYMBOL_EXPORT_OLD(int, crypt_format, 2, 0,
 	void *params)
 {
 	return _crypt_format(cd, type, cipher, cipher_mode, uuid, volume_key, volume_key_size, params, false);
+}
+
+static int hw_wrapped_key_export(struct volume_key *vk, char **wrapped_key,
+				 size_t *wrapped_key_size)
+{
+	char *key;
+
+	if (!vk || !wrapped_key || !wrapped_key_size)
+		return -EINVAL;
+
+	key = crypt_safe_alloc(crypt_volume_key_length(vk));
+	if (!key)
+		return -ENOMEM;
+
+	crypt_safe_memcpy(key, crypt_volume_key_get_key(vk), crypt_volume_key_length(vk));
+	*wrapped_key = key;
+	*wrapped_key_size = crypt_volume_key_length(vk);
+	return 0;
+}
+
+int crypt_hw_wrapped_key_generate(struct crypt_device *cd, char **wrapped_key,
+				  size_t *wrapped_key_size)
+{
+	struct volume_key *vk = NULL;
+	int r;
+
+	if (!cd || !wrapped_key || !wrapped_key_size)
+		return -EINVAL;
+
+	*wrapped_key = NULL;
+	*wrapped_key_size = 0;
+
+	r = hw_wrapped_key_generate(cd, &vk);
+	if (!r)
+		r = hw_wrapped_key_export(vk, wrapped_key, wrapped_key_size);
+
+	crypt_free_volume_key(vk);
+	return r;
+}
+
+int crypt_hw_wrapped_key_import(struct crypt_device *cd, const char *raw_key,
+				size_t raw_key_size, char **wrapped_key,
+				size_t *wrapped_key_size)
+{
+	struct volume_key *vk = NULL;
+	int r;
+
+	if (!cd || !raw_key || !raw_key_size || !wrapped_key || !wrapped_key_size)
+		return -EINVAL;
+
+	*wrapped_key = NULL;
+	*wrapped_key_size = 0;
+
+	r = hw_wrapped_key_import(cd, raw_key, raw_key_size, &vk);
+	if (!r)
+		r = hw_wrapped_key_export(vk, wrapped_key, wrapped_key_size);
+
+	crypt_free_volume_key(vk);
+	return r;
+}
+
+int crypt_hw_wrapped_key_derive_secret(struct crypt_device *cd,
+				       const char *wrapped_key,
+				       size_t wrapped_key_size,
+				       char **secret,
+				       size_t *secret_size)
+{
+	struct volume_key *vk;
+	int r;
+
+	if (!cd || !wrapped_key || !wrapped_key_size ||
+	    wrapped_key_size > HW_WRAPPED_KEY_MAX_SIZE || !secret || !secret_size)
+		return -EINVAL;
+
+	*secret = NULL;
+	*secret_size = 0;
+
+	vk = crypt_alloc_volume_key_typed(wrapped_key_size, wrapped_key,
+					  VOLUME_KEY_HW_WRAPPED_LONG_TERM);
+	if (!vk)
+		return -ENOMEM;
+
+	r = hw_wrapped_key_derive_secret(cd, vk, secret, secret_size);
+	crypt_free_volume_key(vk);
+	return r;
+}
+
+int crypt_format_luks2_hw_wrapped(struct crypt_device *cd, const char *cipher,
+				  const char *cipher_mode, const char *uuid,
+				  const char *wrapped_key, size_t wrapped_key_size,
+				  struct crypt_params_luks2 *params)
+{
+	int r;
+
+	if (!cd || !cipher || !cipher_mode || !wrapped_key || !wrapped_key_size)
+		return -EINVAL;
+
+	if (cd->type) {
+		log_dbg(cd, "Context already formatted as %s.", cd->type);
+		return -EINVAL;
+	}
+
+	crypt_reset_null_type(cd);
+
+	r = init_crypto(cd);
+	if (r < 0)
+		return r;
+
+	r = _crypt_format_luks2(cd, cipher, cipher_mode, uuid, wrapped_key,
+				wrapped_key_size, params, true, false, true);
+	if (r < 0) {
+		crypt_set_null_type(cd);
+		crypt_free_volume_key(cd->volume_key);
+		cd->volume_key = NULL;
+	}
+
+	return r;
 }
 
 int crypt_repair(struct crypt_device *cd,
@@ -3404,7 +3713,13 @@ static int _compare_crypt_devices(struct crypt_device *cd,
 
 	if (crypt_volume_key_length(tgt->u.crypt.vk) == 0 && crypt_is_cipher_null(tgt->u.crypt.cipher))
 		log_dbg(cd, "Existing device uses cipher null. Skipping key comparison.");
-	else if (cd && isLUKS2(cd->type)) {
+	else if (src->type == DM_INLINECRYPT) {
+		if (crypt_volume_key_get_type(src->u.crypt.vk) != VOLUME_KEY_HW_WRAPPED_EPHEMERAL ||
+		    crypt_volume_key_get_type(tgt->u.crypt.vk) != VOLUME_KEY_HW_WRAPPED_EPHEMERAL) {
+			log_dbg(cd, "Inline encryption key types do not match.");
+			goto out;
+		}
+	} else if (cd && isLUKS2(cd->type)) {
 		if (_compare_volume_keys_luks2(src->u.crypt.vk, tgt->u.crypt.vk)) {
 			log_dbg(cd, "Keys in LUKS2 context and target device do not match.");
 			goto out;
@@ -3514,6 +3829,7 @@ int crypt_compare_dm_devices(struct crypt_device *cd,
 
 		switch (s->type) {
 		case DM_CRYPT:
+		case DM_INLINECRYPT:
 			r = _compare_crypt_devices(cd, s, t);
 			break;
 		case DM_INTEGRITY:
@@ -3561,7 +3877,7 @@ static int _reload_device(struct crypt_device *cd, const char *name,
 	}
 
 	if (!single_segment(&tdmd) ||
-	    (tgt->type != DM_CRYPT && tgt->type != DM_INTEGRITY) ||
+	    (tgt->type != DM_CRYPT && tgt->type != DM_INLINECRYPT && tgt->type != DM_INTEGRITY) ||
 	    (tgt->type == DM_CRYPT && tgt->u.crypt.tag_size)) {
 		r = -ENOTSUP;
 		log_err(cd, _("Unsupported parameters on device %s."), name);
@@ -3589,12 +3905,13 @@ static int _reload_device(struct crypt_device *cd, const char *name,
 	 * it was properly verified in crypt_compare_dm_devices
 	 * call above.
 	 */
-	if (isLUKS2(cd->type) && tgt->type == DM_CRYPT && src->u.crypt.vk) {
+	if (isLUKS2(cd->type) &&
+	    (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT) && src->u.crypt.vk) {
 		crypt_free_volume_key(tgt->u.crypt.vk);
 		tgt->u.crypt.vk = src->u.crypt.vk;
 	}
 
-	if (tgt->type == DM_CRYPT)
+	if (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT)
 		r = device_block_adjust(cd, src->data_device, DEV_OK,
 					src->u.crypt.offset, &sdmd->size, NULL);
 	else if (tgt->type == DM_INTEGRITY)
@@ -3612,7 +3929,8 @@ static int _reload_device(struct crypt_device *cd, const char *name,
 	r = dm_reload_device(cd, name, &tdmd, dmflags, 1);
 out:
 	/* otherwise dm_targets_free would free src key */
-	if (tgt->type == DM_CRYPT && src->u.crypt.vk == tgt->u.crypt.vk)
+	if ((tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT) &&
+	    src->u.crypt.vk == tgt->u.crypt.vk)
 		tgt->u.crypt.vk = NULL;
 
 	dm_targets_free(cd, &tdmd);
@@ -3652,7 +3970,9 @@ static int _reload_device_with_integrity(struct crypt_device *cd,
 		return -EINVAL;
 	}
 
-	if (!single_segment(&tdmd) || tgt->type != DM_CRYPT || !tgt->u.crypt.tag_size) {
+	if (!single_segment(&tdmd) ||
+	    !((tgt->type == DM_CRYPT && tgt->u.crypt.tag_size) ||
+	      tgt->type == DM_INLINECRYPT)) {
 		log_err(cd, _("Unsupported parameters on device %s."), name);
 		r = -ENOTSUP;
 		goto out;
@@ -3738,13 +4058,13 @@ static int _reload_device_with_integrity(struct crypt_device *cd,
 		goto out;
 	}
 
-	if ((r = dm_suspend_device(cd, name, 0))) {
+	if ((r = dm_suspend_device(cd, name, 0, DM_UNKNOWN))) {
 		log_err(cd, _("Failed to suspend device %s."), name);
 		clear = true;
 		goto out;
 	}
 
-	if ((r = dm_suspend_device(cd, iname, 0))) {
+	if ((r = dm_suspend_device(cd, iname, 0, DM_UNKNOWN))) {
 		log_err(cd, _("Failed to suspend device %s."), iname);
 		clear = true;
 		goto out;
@@ -3835,7 +4155,8 @@ int crypt_resize(struct crypt_device *cd, const char *name, uint64_t new_size)
 		log_err(cd, _("Device %s is not active."), name);
 		return -EINVAL;
 	}
-	if (!single_segment(&dmdq) || (tgt->type != DM_CRYPT && tgt->type != DM_INTEGRITY)) {
+	if (!single_segment(&dmdq) ||
+	    (tgt->type != DM_CRYPT && tgt->type != DM_INLINECRYPT && tgt->type != DM_INTEGRITY)) {
 		log_dbg(cd, "Unsupported device table detected in %s.", name);
 		r = -EINVAL;
 		goto out;
@@ -3917,7 +4238,8 @@ int crypt_resize(struct crypt_device *cd, const char *name, uint64_t new_size)
 	if (r)
 		goto out;
 
-	if (MISALIGNED(new_size, (tgt->type == DM_CRYPT ? tgt->u.crypt.sector_size : tgt->u.integrity.sector_size) >> SECTOR_SHIFT)) {
+	if (MISALIGNED(new_size, (tgt->type == DM_INTEGRITY ? tgt->u.integrity.sector_size :
+							      tgt->u.crypt.sector_size) >> SECTOR_SHIFT)) {
 		log_err(cd, _("Device size is not aligned to requested sector size."));
 		r = -EINVAL;
 		goto out;
@@ -3938,6 +4260,13 @@ int crypt_resize(struct crypt_device *cd, const char *name, uint64_t new_size)
 				tgt->u.crypt.vk, crypt_get_cipher_spec(cd),
 				crypt_get_iv_offset(cd), crypt_get_data_offset(cd),
 				crypt_get_integrity(cd), crypt_get_integrity_key_size(cd, true), crypt_get_integrity_tag_size(cd),
+				crypt_get_sector_size(cd));
+		if (r < 0)
+			goto out;
+	} else if (tgt->type == DM_INLINECRYPT) {
+		r = dm_inlinecrypt_target_set(&dmd.segment, 0, new_size, crypt_data_device(cd),
+				tgt->u.crypt.vk, crypt_get_cipher_spec(cd),
+				crypt_get_iv_offset(cd), crypt_get_data_offset(cd),
 				crypt_get_sector_size(cd));
 		if (r < 0)
 			goto out;
@@ -3963,7 +4292,8 @@ int crypt_resize(struct crypt_device *cd, const char *name, uint64_t new_size)
 		if (isTCRYPT(cd->type))
 			r = -ENOTSUP;
 		else if (isLUKS2(cd->type))
-			r = LUKS2_unmet_requirements(cd, &cd->u.luks2.hdr, 0, 0);
+			r = LUKS2_unmet_requirements(cd, &cd->u.luks2.hdr,
+				CRYPT_REQUIREMENT_HW_WRAPPED_KEY, 0);
 
 		if (!r) {
 			/* Skip flush and lockfs if extending device */
@@ -4186,7 +4516,7 @@ void crypt_free(struct crypt_device *cd)
 int crypt_suspend(struct crypt_device *cd,
 		  const char *name)
 {
-	bool dm_opal_uuid;
+	bool dm_opal_uuid, upper_integrity = false;
 	crypt_status_info ci;
 	int r;
 	struct crypt_dm_active_device dmd, dmdi = {};
@@ -4252,9 +4582,26 @@ int crypt_suspend(struct crypt_device *cd,
 		goto out;
 	}
 
-	/* check UUID of integrity device underneath crypt device */
+	/* Check the UUID of the companion integrity/inline-encryption device. */
 	if (crypt_get_integrity_tag_size(cd))
 	    iname = dm_get_active_iname(cd, name);
+	if (isLUKS2(cd->type) &&
+	    LUKS2_segment_is_hw_wrapped_integrity(&cd->u.luks2.hdr,
+					       CRYPT_DEFAULT_SEGMENT)) {
+		upper_integrity = true;
+		if (!iname || tgt->type != DM_INTEGRITY) {
+			r = -EINVAL;
+			goto out;
+		}
+		r = dm_query_device(cd, iname,
+				DM_ACTIVE_CRYPT_KEY | DM_ACTIVE_CRYPT_KEYSIZE,
+				&dmdi);
+		if (r < 0 || !single_segment(&dmdi) ||
+		    dmdi.segment.type != DM_INLINECRYPT) {
+			r = -EINVAL;
+			goto out;
+		}
+	}
 
 	r = dm_status_suspended(cd, name);
 	if (r < 0)
@@ -4280,11 +4627,12 @@ int crypt_suspend(struct crypt_device *cd,
 	}
 
 	/* we can't simply wipe wrapped keys. HW OPAL only encryption does not use dm-crypt target */
-	if (crypt_cipher_wrapped_key(crypt_get_cipher(cd), crypt_get_cipher_mode(cd)) ||
+	if ((crypt_cipher_wrapped_key(crypt_get_cipher(cd), crypt_get_cipher_mode(cd)) &&
+	     (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT)) ||
 	    (dm_opal_uuid && tgt->type == DM_LINEAR))
 		dmflags &= ~DM_SUSPEND_WIPE_KEY;
 
-	r = dm_suspend_device(cd, name, dmflags);
+	r = dm_suspend_device(cd, name, dmflags, tgt->type);
 	if (r) {
 		if (r == -ENOTSUP)
 			log_err(cd, _("Suspend is not supported for device %s."), name);
@@ -4293,15 +4641,20 @@ int crypt_suspend(struct crypt_device *cd,
 		goto out;
 	}
 
-	/* Suspend integrity device underneath; keep crypt suspended if it fails */
+	/* Suspend the lower stack device; keep the upper device suspended on failure. */
 	if (iname) {
-		r = dm_suspend_device(cd, iname, 0);
+		r = dm_suspend_device(cd, iname,
+			upper_integrity ? DM_SUSPEND_WIPE_KEY : 0,
+			upper_integrity ? DM_INLINECRYPT : DM_INTEGRITY);
 		if (r)
 			log_err(cd, _("Error during suspending device %s."), iname);
 	}
 
-	if (single_segment(&dmd) && tgt->type == DM_CRYPT)
+	if (single_segment(&dmd) &&
+	    (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT))
 		crypt_volume_key_drop_kernel_key(cd, tgt->u.crypt.vk);
+	if (upper_integrity)
+		crypt_volume_key_drop_kernel_key(cd, dmdi.segment.u.crypt.vk);
 
 	if (dm_opal_uuid && crypt_data_device(cd)) {
 		r = opal_exclusive_lock(cd, crypt_data_device(cd), &opal_lh);
@@ -4340,7 +4693,7 @@ static int resume_luks1_by_volume_key(struct crypt_device *cd,
 		vk = zerokey;
 	}
 
-	r = dm_resume_and_reinstate_key(cd, name, vk);
+	r = dm_resume_and_reinstate_key(cd, name, vk, DM_CRYPT);
 
 	if (r == -ENOTSUP)
 		log_err(cd, _("Resume is not supported for device %s."), name);
@@ -4451,20 +4804,45 @@ static int resume_luks2_by_volume_key(struct crypt_device *cd,
 	bool use_keyring;
 	int r, enc_type;
 	uint32_t opal_segment_number;
-	struct volume_key *p_crypt = vk, *p_opal = NULL, *zerokey = NULL, *crypt_key = NULL, *opal_key = NULL;
+	struct volume_key *p_crypt = vk, *p_opal = NULL, *zerokey = NULL,
+		*crypt_key = NULL, *runtime_key = NULL, *integrity_key = NULL,
+		*opal_key = NULL;
 	char *iname = NULL;
 	struct crypt_lock_handle *opal_lh = NULL;
 	key_serial_t kid1 = 0, kid2 = 0;
+	bool integrity_resumed = false, inline_resumed = false;
+	bool upper_integrity;
 
 	assert(digest >= 0);
 	assert(vk && crypt_volume_key_get_id(vk) == digest);
 	assert(name);
+	upper_integrity = LUKS2_segment_is_hw_wrapped_integrity(
+			&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT);
 
 	enc_type = crypt_get_hw_encryption_type(cd);
 	if (enc_type < 0)
 		return enc_type;
 
 	use_keyring = crypt_use_keyring_for_vk(cd);
+
+	if (enc_type == CRYPT_INLINE_HW_WRAPPED) {
+		if (!kernel_keyring_support())
+			return -ENOTSUP;
+
+		crypt_volume_key_set_type(vk, VOLUME_KEY_HW_WRAPPED_LONG_TERM);
+		if (upper_integrity) {
+			r = hw_wrapped_key_derive_integrity_key(cd, vk, LUKS_UUID(cd),
+									&integrity_key);
+			if (r < 0)
+				return r;
+		}
+		r = hw_wrapped_key_prepare(cd, vk, &runtime_key);
+		if (r < 0)
+			goto out;
+		crypt_volume_key_set_id(runtime_key, digest);
+		p_crypt = runtime_key;
+		use_keyring = true;
+	}
 
 	if (enc_type == CRYPT_OPAL_HW_ONLY || enc_type == CRYPT_SW_AND_OPAL_HW) {
 		r = LUKS2_get_opal_segment_number(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT,
@@ -4523,18 +4901,51 @@ static int resume_luks2_by_volume_key(struct crypt_device *cd,
 		}
 	}
 
-	if (crypt_get_integrity_tag_size(cd) &&
-	    (iname = dm_get_active_iname(cd, name))) {
-		r = dm_resume_device(cd, iname, 0);
-		if (r)
+	if (upper_integrity) {
+		iname = dm_get_active_iname(cd, name);
+		if (!iname) {
+			r = -EINVAL;
+			goto out;
+		}
+
+		r = dm_resume_and_reinstate_key(cd, iname, p_crypt, DM_INLINECRYPT);
+		if (r < 0) {
 			log_err(cd, _("Error during resuming device %s."), iname);
-		free(iname);
+			goto out;
+		}
+		inline_resumed = true;
+
+		r = dm_resume_and_reinstate_key(cd, name, integrity_key, DM_INTEGRITY);
+		if (r < 0) {
+			log_err(cd, _("Error during resuming device %s."), name);
+			goto out;
+		}
+		integrity_resumed = true;
+	} else if (crypt_get_integrity_tag_size(cd) && !integrity_resumed) {
+		iname = dm_get_active_iname(cd, name);
+		if (!iname) {
+			r = -EINVAL;
+			goto out;
+		}
+
+		if (integrity_key)
+			r = dm_resume_and_reinstate_key(cd, iname, integrity_key, DM_INTEGRITY);
+		else
+			r = dm_resume_device(cd, iname, 0);
+		if (r) {
+			log_err(cd, _("Error during resuming device %s."), iname);
+			goto out;
+		}
+		integrity_resumed = true;
 	}
 
-	if (enc_type == CRYPT_OPAL_HW_ONLY)
+	if (upper_integrity)
+		r = 0;
+	else if (enc_type == CRYPT_OPAL_HW_ONLY)
 		r = dm_resume_device(cd, name, 0);
 	else
-		r = dm_resume_and_reinstate_key(cd, name, p_crypt);
+		r = dm_resume_and_reinstate_key(cd, name, p_crypt,
+			enc_type == CRYPT_INLINE_HW_WRAPPED ? DM_INLINECRYPT : DM_CRYPT);
 
 	if (r == -ENOTSUP)
 		log_err(cd, _("Resume is not supported for device %s."), name);
@@ -4542,6 +4953,23 @@ static int resume_luks2_by_volume_key(struct crypt_device *cd,
 		log_err(cd, _("Error during resuming device %s."), name);
 
 out:
+	if (r < 0 && integrity_resumed && integrity_key) {
+		const char *integrity_name = upper_integrity ? name : iname;
+		int sr = dm_suspend_device(cd, integrity_name,
+				DM_SUSPEND_WIPE_KEY, DM_INTEGRITY);
+
+		if (sr)
+			log_err(cd, _("Failed to return integrity device %s to secure suspension."),
+				integrity_name);
+	}
+	if (r < 0 && upper_integrity && inline_resumed) {
+		int sr = dm_suspend_device(cd, iname,
+				DM_SUSPEND_WIPE_KEY, DM_INLINECRYPT);
+
+		if (sr)
+			log_err(cd, _("Failed to return inline encryption device %s to secure suspension."),
+				iname);
+	}
 	if (r < 0) {
 		crypt_drop_uploaded_keyring_key(cd, p_crypt);
 		if (cd->link_vk_to_keyring && kid1)
@@ -4557,6 +4985,9 @@ out:
 	crypt_free_volume_key(zerokey);
 	crypt_free_volume_key(opal_key);
 	crypt_free_volume_key(crypt_key);
+	crypt_free_volume_key(runtime_key);
+	crypt_free_volume_key(integrity_key);
+	free(iname);
 
 	return r;
 }
@@ -5039,7 +5470,7 @@ static int _create_device_with_integrity(struct crypt_device *cd,
 		return -EINVAL;
 
 	tgt = &dmd->segment;
-	if (tgt->type != DM_CRYPT)
+	if (tgt->type != DM_CRYPT && tgt->type != DM_INLINECRYPT)
 		return -EINVAL;
 
 	device_check = dmd->flags & CRYPT_ACTIVATE_SHARED ? DEV_OK : DEV_EXCL;
@@ -5099,7 +5530,8 @@ int create_or_reload_device(struct crypt_device *cd, const char *name,
 		return -EINVAL;
 
 	tgt = &dmd->segment;
-	if (tgt->type != DM_CRYPT && tgt->type != DM_INTEGRITY && tgt->type != DM_LINEAR)
+	if (tgt->type != DM_CRYPT && tgt->type != DM_INLINECRYPT &&
+	    tgt->type != DM_INTEGRITY && tgt->type != DM_LINEAR)
 		return -EINVAL;
 
 	/* drop CRYPT_ACTIVATE_REFRESH flag if any device is inactive */
@@ -5113,9 +5545,9 @@ int create_or_reload_device(struct crypt_device *cd, const char *name,
 			dmflags = DM_SUSPEND_SKIP_LOCKFS | DM_SUSPEND_NOFLUSH;
 		r = _reload_device(cd, name, dmd, dmflags);
 	} else {
-		if (tgt->type == DM_CRYPT || tgt->type == DM_LINEAR) {
+		if (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT || tgt->type == DM_LINEAR) {
 			device_check = dmd->flags & CRYPT_ACTIVATE_SHARED ? DEV_OK : DEV_EXCL;
-			offset = tgt->type == DM_CRYPT ? tgt->u.crypt.offset : tgt->u.linear.offset;
+			offset = tgt->type == DM_LINEAR ? tgt->u.linear.offset : tgt->u.crypt.offset;
 
 			r = device_block_adjust(cd, tgt->data_device, device_check,
 					offset, &dmd->size, &dmd->flags);
@@ -5173,6 +5605,174 @@ out:
 	free(ipath);
 	free(iname);
 
+	return r;
+}
+
+static int _reload_device_with_upper_integrity(struct crypt_device *cd,
+		const char *name, const char *iname,
+		struct crypt_dm_active_device *inline_dmd,
+		struct crypt_dm_active_device *integrity_dmd)
+{
+	struct crypt_dm_active_device active_inline = {}, active_integrity = {};
+	bool loaded_inline = false, loaded_integrity = false, suspended = false;
+	int r;
+
+	r = dm_query_device(cd, iname, DM_ACTIVE_DEVICE | DM_ACTIVE_UUID |
+			DM_ACTIVE_CRYPT_CIPHER | DM_ACTIVE_CRYPT_KEYSIZE |
+			DM_ACTIVE_CRYPT_KEY, &active_inline);
+	if (r < 0 || !single_segment(&active_inline) ||
+	    active_inline.segment.type != DM_INLINECRYPT) {
+		r = -ENOTSUP;
+		goto out;
+	}
+
+	r = dm_query_device(cd, name, DM_ACTIVE_DEVICE | DM_ACTIVE_UUID |
+			DM_ACTIVE_CRYPT_KEYSIZE | DM_ACTIVE_CRYPT_KEY |
+			DM_ACTIVE_INTEGRITY_PARAMS, &active_integrity);
+	if (r < 0 || !single_segment(&active_integrity) ||
+	    active_integrity.segment.type != DM_INTEGRITY) {
+		r = -ENOTSUP;
+		goto out;
+	}
+
+	r = device_block_adjust(cd, inline_dmd->segment.data_device, DEV_OK,
+			inline_dmd->segment.u.crypt.offset, &inline_dmd->size, NULL);
+	if (r < 0)
+		goto out;
+	inline_dmd->segment.size = inline_dmd->size;
+
+	r = crypt_compare_dm_devices(cd, inline_dmd, &active_inline);
+	if (r < 0) {
+		log_err(cd, _("Inline encryption devices mismatch."));
+		goto out;
+	}
+	r = crypt_compare_dm_devices(cd, integrity_dmd, &active_integrity);
+	if (r < 0) {
+		log_err(cd, _("Integrity devices mismatch."));
+		goto out;
+	}
+
+	if (active_inline.flags & CRYPT_ACTIVATE_READONLY)
+		inline_dmd->flags |= CRYPT_ACTIVATE_READONLY;
+	else
+		inline_dmd->flags &= ~CRYPT_ACTIVATE_READONLY;
+	if (active_integrity.flags & CRYPT_ACTIVATE_READONLY)
+		integrity_dmd->flags |= CRYPT_ACTIVATE_READONLY;
+	else
+		integrity_dmd->flags &= ~CRYPT_ACTIVATE_READONLY;
+
+	r = dm_reload_device(cd, iname, inline_dmd, 0, 0);
+	if (r < 0)
+		goto out;
+	loaded_inline = true;
+	r = dm_reload_device(cd, name, integrity_dmd, 0, 0);
+	if (r < 0)
+		goto out;
+	loaded_integrity = true;
+
+	r = dm_suspend_device(cd, name, 0, DM_UNKNOWN);
+	if (r < 0)
+		goto out;
+	suspended = true;
+	r = dm_suspend_device(cd, iname, 0, DM_UNKNOWN);
+	if (r < 0)
+		goto fatal;
+
+	r = dm_resume_device(cd, iname, act2dmflags(inline_dmd->flags));
+	if (r < 0)
+		goto fatal;
+	r = dm_resume_device(cd, name, act2dmflags(integrity_dmd->flags));
+	if (r < 0)
+		goto fatal;
+
+	goto out;
+
+fatal:
+	log_err(cd, _("Fatal error while reloading device %s (on top of device %s)."),
+		name, iname);
+	if (dm_error_device(cd, name))
+		log_err(cd, _("Failed to switch device %s to dm-error."), name);
+	if (dm_error_device(cd, iname))
+		log_err(cd, _("Failed to switch device %s to dm-error."), iname);
+out:
+	if (r < 0 && !suspended) {
+		if (loaded_integrity)
+			dm_clear_device(cd, name);
+		if (loaded_inline)
+			dm_clear_device(cd, iname);
+	}
+	dm_targets_free(cd, &active_integrity);
+	dm_targets_free(cd, &active_inline);
+	free(CONST_CAST(void*)active_integrity.uuid);
+	free(CONST_CAST(void*)active_inline.uuid);
+	return r;
+}
+
+int create_or_reload_device_with_upper_integrity(struct crypt_device *cd,
+		const char *name, const char *type,
+		struct crypt_dm_active_device *inline_dmd,
+		const struct crypt_params_integrity *integrity_params,
+		struct volume_key *integrity_key,
+		uint64_t expected_data_sectors)
+{
+	struct crypt_dm_active_device integrity_dmd = {};
+	struct device *inline_device = NULL;
+	char *iname = NULL, *ipath = NULL;
+	uint32_t activation_flags;
+	bool created = false;
+	int r;
+
+	if (!cd || !name || !type || !inline_dmd || !integrity_params ||
+	    !integrity_key || !single_segment(inline_dmd) ||
+	    inline_dmd->segment.type != DM_INLINECRYPT)
+		return -EINVAL;
+
+	activation_flags = inline_dmd->flags;
+	r = dm_get_iname(name, &iname, false);
+	if (r < 0)
+		goto out;
+	r = dm_get_iname(name, &ipath, true);
+	if (r < 0)
+		goto out;
+	r = check_devices(cd, name, iname, &activation_flags);
+	if (r < 0)
+		goto out;
+
+	inline_dmd->flags = activation_flags | CRYPT_ACTIVATE_PRIVATE;
+	if (!(activation_flags & CRYPT_ACTIVATE_REFRESH)) {
+		r = create_or_reload_device(cd, iname, CRYPT_SUBDEV, inline_dmd);
+		if (r < 0)
+			goto out;
+		created = true;
+	}
+
+	r = device_alloc(cd, &inline_device, ipath);
+	if (r < 0)
+		goto out;
+	r = INTEGRITY_create_dmd_device_on_device(cd, integrity_params,
+			integrity_key, NULL, NULL, inline_device, 0,
+			&integrity_dmd, activation_flags, 0);
+	if (r < 0)
+		goto out;
+	if (expected_data_sectors && integrity_dmd.size != expected_data_sectors) {
+		log_err(cd, _("Upper dm-integrity device provides an unexpected number of data sectors."));
+		r = -EINVAL;
+		goto out;
+	}
+	integrity_dmd.uuid = inline_dmd->uuid;
+
+	if (activation_flags & CRYPT_ACTIVATE_REFRESH)
+		r = _reload_device_with_upper_integrity(cd, name, iname,
+				inline_dmd, &integrity_dmd);
+	else
+		r = INTEGRITY_activate_dmd_device(cd, name, type, &integrity_dmd, 0);
+out:
+	if (r < 0 && created)
+		dm_remove_device(cd, iname, 0);
+	device_free(cd, inline_device);
+	dm_targets_free(cd, &integrity_dmd);
+	free(ipath);
+	free(iname);
 	return r;
 }
 
@@ -5253,7 +5853,7 @@ static int _activate_reencrypt_device_by_vk(struct crypt_device *cd,
 
 		r = LUKS2_digest_verify_by_segment(cd, &cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT, vk);
 		if (r >= 0)
-			r = LUKS2_activate(cd, name, vk, NULL, flags);
+			r = LUKS2_activate(cd, name, vk, NULL, NULL, flags);
 		goto out;
 	}
 	if (ri > CRYPT_REENCRYPT_CLEAN) {
@@ -5285,6 +5885,7 @@ static int _activate_luks2_by_volume_key(struct crypt_device *cd,
 	const char *name,
 	struct volume_key *vk,
 	struct volume_key *external_key,
+	struct volume_key *integrity_key,
 	uint32_t flags)
 {
 	int r;
@@ -5299,7 +5900,7 @@ static int _activate_luks2_by_volume_key(struct crypt_device *cd,
 	} else {
 		/* hw-opal data segment type does not require volume key for activation */
 		assert(!vk || crypt_volume_key_get_id(vk) == LUKS2_digest_by_segment(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT));
-		r = LUKS2_activate(cd, name, vk, external_key, flags);
+		r = LUKS2_activate(cd, name, vk, external_key, integrity_key, flags);
 	}
 
 	return r;
@@ -5309,6 +5910,7 @@ static int _activate_luks2_by_volume_key(struct crypt_device *cd,
 	const char *name,
 	struct volume_key *vk,
 	struct volume_key *external_key,
+	struct volume_key *integrity_key,
 	uint32_t flags)
 {
 	int r;
@@ -5322,7 +5924,7 @@ static int _activate_luks2_by_volume_key(struct crypt_device *cd,
 		r = -ENOTSUP;
 	} else {
 		assert(crypt_volume_key_get_id(vk) == LUKS2_digest_by_segment(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT));
-		r = LUKS2_activate(cd, name, vk, external_key, flags);
+		r = LUKS2_activate(cd, name, vk, external_key, integrity_key, flags);
 	}
 
 	return r;
@@ -5446,6 +6048,7 @@ static int _activate_by_volume_key(struct crypt_device *cd,
 	const char *name,
 	struct volume_key *vk,
 	struct volume_key *external_key,
+	struct volume_key *integrity_key,
 	uint32_t flags)
 {
 	int r;
@@ -5469,7 +6072,7 @@ static int _activate_by_volume_key(struct crypt_device *cd,
 
 		r = LUKS1_activate(cd, name, vk, flags);
 	} else if (isLUKS2(cd->type)) {
-		r = _activate_luks2_by_volume_key(cd, name, vk, external_key, flags);
+		r = _activate_luks2_by_volume_key(cd, name, vk, external_key, integrity_key, flags);
 	} else if (isVERITY(cd->type)) {
 		assert(crypt_volume_key_get_id(vk) == KEY_VERIFIED);
 		r = VERITY_activate(cd, name, vk, external_key, cd->u.verity.fec_device,
@@ -5510,7 +6113,9 @@ int crypt_activate_by_keyslot_context(struct crypt_device *cd,
 	uint32_t flags)
 {
 	bool use_keyring, luks2_reencryption = false;
-	struct volume_key *p_ext_key, *crypt_key = NULL, *opal_key = NULL, *vk = NULL,
+	struct volume_key *p_ext_key, *crypt_key = NULL, *runtime_key = NULL,
+		*integrity_key = NULL,
+		*opal_key = NULL, *vk = NULL,
 		*vk_sign = NULL, *p_crypt = NULL;
 	size_t passphrase_size;
 	const char *passphrase = NULL;
@@ -5525,7 +6130,10 @@ int crypt_activate_by_keyslot_context(struct crypt_device *cd,
 		name ? "Activating" : "Checking", name ?: "passphrase", keyslot, keyslot_context_type_string(kc));
 	if (!name && (flags & CRYPT_ACTIVATE_REFRESH))
 		return -EINVAL;
-	if ((flags & CRYPT_ACTIVATE_KEYRING_KEY) && !crypt_use_keyring_for_vk(cd))
+	if ((flags & CRYPT_ACTIVATE_KEYRING_KEY) && !crypt_use_keyring_for_vk(cd) &&
+	    !(isLUKS2(cd->type) &&
+	      LUKS2_segment_is_hw_wrapped(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT) &&
+	      kernel_keyring_support()))
 		return -EINVAL;
 	if ((flags & CRYPT_ACTIVATE_ALLOW_UNBOUND_KEY) && name)
 		return -EINVAL;
@@ -5645,6 +6253,19 @@ int crypt_activate_by_keyslot_context(struct crypt_device *cd,
 		goto out;
 
 	if (isLUKS2(cd->type)) {
+		bool hw_wrapped = LUKS2_segment_is_hw_wrapped(&cd->u.luks2.hdr,
+							      CRYPT_DEFAULT_SEGMENT);
+
+		if (hw_wrapped) {
+			if (luks2_reencryption ||
+			    LUKS2_segment_is_hw_opal(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT)) {
+				r = -ENOTSUP;
+				goto out;
+			}
+
+			crypt_volume_key_set_type(vk, VOLUME_KEY_HW_WRAPPED_LONG_TERM);
+		}
+
 		/* split the key only if we do activation */
 		if (name && LUKS2_segment_is_hw_opal(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT)) {
 			r = LUKS2_split_crypt_and_opal_keys(cd, &cd->u.luks2.hdr,
@@ -5663,7 +6284,30 @@ int crypt_activate_by_keyslot_context(struct crypt_device *cd,
 			p_ext_key = NULL;
 		}
 
-		if (!crypt_use_keyring_for_vk(cd))
+		if (hw_wrapped && (name || (flags & CRYPT_ACTIVATE_KEYRING_KEY))) {
+			if (!kernel_keyring_support()) {
+				r = -ENOTSUP;
+				goto out;
+			}
+
+			if (name && LUKS2_segment_is_hw_wrapped_integrity(
+					&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT)) {
+				r = hw_wrapped_key_derive_integrity_key(cd, vk, LUKS_UUID(cd),
+									&integrity_key);
+				if (r < 0)
+					goto out;
+			}
+
+			r = hw_wrapped_key_prepare(cd, vk, &runtime_key);
+			if (r < 0)
+				goto out;
+			crypt_volume_key_set_id(runtime_key, crypt_volume_key_get_id(vk));
+			p_crypt = runtime_key;
+		}
+
+		if (hw_wrapped)
+			use_keyring = name || (flags & CRYPT_ACTIVATE_KEYRING_KEY);
+		else if (!crypt_use_keyring_for_vk(cd))
 			use_keyring = false;
 		else
 			/* Force keyring use for activation of LUKS2 device in reencryption */
@@ -5694,7 +6338,7 @@ int crypt_activate_by_keyslot_context(struct crypt_device *cd,
 	}
 
 	if (name)
-		r = _activate_by_volume_key(cd, name, p_crypt, p_ext_key, flags);
+		r = _activate_by_volume_key(cd, name, p_crypt, p_ext_key, integrity_key, flags);
 
 	if (r >= 0 && unlocked_keyslot >= 0)
 		r = unlocked_keyslot;
@@ -5702,6 +6346,7 @@ out:
 	if (r < 0) {
 		crypt_drop_uploaded_keyring_key(cd, vk);
 		crypt_drop_uploaded_keyring_key(cd, crypt_key);
+		crypt_drop_uploaded_keyring_key(cd, runtime_key);
 		if (cd->link_vk_to_keyring && kid1)
 			crypt_unlink_key_from_custom_keyring(cd, kid1);
 		if (cd->link_vk_to_keyring && kid2)
@@ -5710,6 +6355,8 @@ out:
 
 	crypt_free_volume_key(vk);
 	crypt_free_volume_key(crypt_key);
+	crypt_free_volume_key(runtime_key);
+	crypt_free_volume_key(integrity_key);
 	crypt_free_volume_key(opal_key);
 	crypt_free_volume_key(vk_sign);
 	return r;
@@ -5951,7 +6598,8 @@ int crypt_get_active_device(struct crypt_device *cd, const char *name,
 		cad->iv_offset	= TCRYPT_get_iv_offset(cd, &cd->u.tcrypt.hdr, &cd->u.tcrypt.params);
 	} else {
 		while (tgt) {
-			if (tgt->type == DM_CRYPT && (min_offset > tgt->u.crypt.offset)) {
+			if ((tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT) &&
+			    (min_offset > tgt->u.crypt.offset)) {
 				min_offset = tgt->u.crypt.offset;
 				cad->iv_offset = tgt->u.crypt.iv_offset;
 			} else if (tgt->type == DM_INTEGRITY && (min_offset > tgt->u.integrity.offset)) {
@@ -6644,8 +7292,9 @@ const char *crypt_keyslot_get_encryption(struct crypt_device *cd, int keyslot, s
 		return cd->u.luks2.keyslot_cipher;
 	}
 
-	if (LUKS2_segment_is_hw_opal(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT)) {
-		/* Fallback to default LUKS2 keyslot encryption */
+	if (LUKS2_segment_is_hw_opal(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT) ||
+	    LUKS2_segment_is_hw_wrapped(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT)) {
+		/* The stored volume key size does not describe a software cipher key. */
 		*key_size = DEFAULT_LUKS2_KEYSLOT_KEYBITS / 8;
 		return DEFAULT_LUKS2_KEYSLOT_CIPHER;
 	}
@@ -6893,7 +7542,9 @@ int crypt_get_hw_encryption_type(struct crypt_device *cd)
 		return -EINVAL;
 
 	if (isLUKS2(cd->type)) {
-		if (LUKS2_segment_is_hw_opal_crypt(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT))
+		if (LUKS2_segment_is_hw_wrapped(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT))
+			return CRYPT_INLINE_HW_WRAPPED;
+		else if (LUKS2_segment_is_hw_opal_crypt(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT))
 			return CRYPT_SW_AND_OPAL_HW;
 		else if (LUKS2_segment_is_hw_opal_only(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT))
 			return CRYPT_OPAL_HW_ONLY;
@@ -6979,6 +7630,12 @@ int crypt_get_integrity_info(struct crypt_device *cd,
 		ip->journal_crypt_key = NULL;
 		return 0;
 	} else if (isLUKS2(cd->type)) {
+		if (LUKS2_segment_is_hw_wrapped_integrity(&cd->u.luks2.hdr,
+							   CRYPT_DEFAULT_SEGMENT)) {
+			hw_wrapped_integrity_params_init(ip);
+			return 0;
+		}
+
 		ip->journal_size = 0; // FIXME
 		ip->journal_watermark = 0; // FIXME
 		ip->journal_commit_time = 0; // FIXME
@@ -7274,8 +7931,17 @@ int crypt_persistent_flags_set(struct crypt_device *cd, crypt_flags_type type, u
 	if (type == CRYPT_FLAGS_ACTIVATION)
 		return LUKS2_config_set_flags(cd, &cd->u.luks2.hdr, flags);
 
-	if (type == CRYPT_FLAGS_REQUIREMENTS)
+	if (type == CRYPT_FLAGS_REQUIREMENTS) {
+		if (!!(flags & CRYPT_REQUIREMENT_HW_WRAPPED_KEY) !=
+		    LUKS2_segment_is_hw_wrapped(&cd->u.luks2.hdr, CRYPT_DEFAULT_SEGMENT))
+			return -EINVAL;
+		if (!!(flags & CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY) !=
+		    LUKS2_segment_is_hw_wrapped_integrity(&cd->u.luks2.hdr,
+							   CRYPT_DEFAULT_SEGMENT))
+			return -EINVAL;
+
 		return LUKS2_config_set_requirements(cd, &cd->u.luks2.hdr, flags, true);
+	}
 
 	return -EINVAL;
 }
@@ -7880,7 +8546,10 @@ int crypt_set_keyring_to_link(struct crypt_device *cd, const char *key_descripti
 	if (!key_description && old_key_description)
 		return -EINVAL;
 
-	if ((r = _onlyLUKS2(cd, 0, CRYPT_REQUIREMENT_OPAL | CRYPT_REQUIREMENT_ONLINE_REENCRYPT)))
+	if ((r = _onlyLUKS2(cd, 0, CRYPT_REQUIREMENT_OPAL |
+					 CRYPT_REQUIREMENT_ONLINE_REENCRYPT |
+					 CRYPT_REQUIREMENT_HW_WRAPPED_KEY |
+					 CRYPT_REQUIREMENT_HW_WRAPPED_KEY_INTEGRITY)))
 		return r;
 
 	if (key_type_desc)
