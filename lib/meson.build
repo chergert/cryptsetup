@@ -58,6 +58,7 @@ libcryptsetup_sources = files(
     'utils_crypt.c',
     'utils_device.c',
     'utils_device_locking.c',
+    'utils_dm_inlinecrypt.c',
     'utils_devpath.c',
     'utils_keyring.c',
     'utils_loop.c',
@@ -66,6 +67,7 @@ libcryptsetup_sources = files(
     'utils_storage_wrappers.c',
     'utils_wipe.c',
     'volumekey.c',
+    'hw_wrapped_key.c',
 )
 
 if enable_static

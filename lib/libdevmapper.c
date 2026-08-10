@@ -19,8 +19,10 @@
 # include <sys/sysmacros.h>     /* for major, minor */
 #endif
 #include "internal.h"
+#include "utils_dm_inlinecrypt.h"
 
 #define DM_CRYPT_TARGET		"crypt"
+#define DM_INLINECRYPT_TARGET	"inlinecrypt"
 #define DM_VERITY_TARGET	"verity"
 #define DM_INTEGRITY_TARGET	"integrity"
 #define DM_LINEAR_TARGET	"linear"
@@ -31,6 +33,7 @@
 /* Set if DM target versions were probed */
 static bool _dm_ioctl_checked = false;
 static bool _dm_crypt_checked = false;
+static bool _dm_inlinecrypt_checked = false;
 static bool _dm_verity_checked = false;
 static bool _dm_integrity_checked = false;
 static bool _dm_zero_checked = false;
@@ -166,6 +169,27 @@ static void _dm_set_crypt_compat(struct crypt_device *cd,
 	_dm_crypt_checked = true;
 }
 
+static void _dm_set_inlinecrypt_compat(struct crypt_device *cd,
+				       unsigned inlinecrypt_maj,
+				       unsigned inlinecrypt_min,
+				       unsigned inlinecrypt_patch)
+{
+	if (_dm_inlinecrypt_checked || inlinecrypt_maj == 0)
+		return;
+
+	log_dbg(cd, "Detected dm-inlinecrypt version %i.%i.%i.",
+		inlinecrypt_maj, inlinecrypt_min, inlinecrypt_patch);
+
+	if (_dm_satisfies_version(1, 0, 0, inlinecrypt_maj, inlinecrypt_min, inlinecrypt_patch))
+		_dm_flags |= DM_INLINECRYPT_SUPPORTED;
+	if (_dm_satisfies_version(1, 1, 0, inlinecrypt_maj, inlinecrypt_min, inlinecrypt_patch))
+		_dm_flags |= DM_INLINECRYPT_KEY_WIPE_SUPPORTED;
+	else
+		log_dbg(cd, "Suspend and resume disabled, no dm-inlinecrypt key wipe/set support.");
+
+	_dm_inlinecrypt_checked = true;
+}
+
 static void _dm_set_verity_compat(struct crypt_device *cd,
 				  unsigned verity_maj,
 				  unsigned verity_min,
@@ -241,6 +265,9 @@ static void _dm_set_integrity_compat(struct crypt_device *cd,
 	if (_dm_satisfies_version(1, 12, 0, integrity_maj, integrity_min, integrity_patch))
 		_dm_flags |= DM_INTEGRITY_INLINE_MODE_SUPPORTED;
 
+	if (_dm_satisfies_version(1, 15, 0, integrity_maj, integrity_min, integrity_patch))
+		_dm_flags |= DM_INTEGRITY_KEY_WIPE_SUPPORTED;
+
 	_dm_integrity_checked = true;
 }
 
@@ -270,6 +297,8 @@ static void _dm_check_target(dm_target_type target_type)
 
 	if (target_type == DM_CRYPT)
 		target_name = DM_CRYPT_TARGET;
+	else if (target_type == DM_INLINECRYPT)
+		target_name = DM_INLINECRYPT_TARGET;
 	else if (target_type == DM_VERITY)
 		target_name = DM_VERITY_TARGET;
 	else if (target_type == DM_INTEGRITY)
@@ -296,11 +325,13 @@ static int _dm_check_versions(struct crypt_device *cd, dm_target_type target_typ
 	int r = 0;
 
 	if ((target_type == DM_CRYPT     && _dm_crypt_checked) ||
+	    (target_type == DM_INLINECRYPT && _dm_inlinecrypt_checked) ||
 	    (target_type == DM_VERITY    && _dm_verity_checked) ||
 	    (target_type == DM_INTEGRITY && _dm_integrity_checked) ||
 	    (target_type == DM_ZERO      && _dm_zero_checked) ||
 	    (target_type == DM_LINEAR) ||
-	    (_dm_crypt_checked && _dm_verity_checked && _dm_integrity_checked && _dm_zero_checked))
+	    (target_type == DM_UNKNOWN && _dm_crypt_checked && _dm_verity_checked &&
+	     _dm_integrity_checked && _dm_zero_checked))
 		return 1;
 
 	/* Shut up DM while checking */
@@ -341,6 +372,10 @@ static int _dm_check_versions(struct crypt_device *cd, dm_target_type target_typ
 			_dm_set_crypt_compat(cd, (unsigned)target->version[0],
 					     (unsigned)target->version[1],
 					     (unsigned)target->version[2]);
+		} else if (!strcmp(DM_INLINECRYPT_TARGET, target->name)) {
+			_dm_set_inlinecrypt_compat(cd, (unsigned)target->version[0],
+						   (unsigned)target->version[1],
+						   (unsigned)target->version[2]);
 		} else if (!strcmp(DM_VERITY_TARGET, target->name)) {
 			_dm_set_verity_compat(cd, (unsigned)target->version[0],
 					      (unsigned)target->version[1],
@@ -374,6 +409,11 @@ out:
 int dm_flags(struct crypt_device *cd, dm_target_type target, uint64_t *flags)
 {
 	_dm_check_versions(cd, target);
+	/* The first probe can discover GET_TARGET_VERSION only after the module-load
+	 * attempt.  Retry once so an initially unloaded dm-inlinecrypt is found. */
+	if (target == DM_INLINECRYPT && !_dm_inlinecrypt_checked &&
+	    (_dm_flags & DM_GET_TARGET_VERSION_SUPPORTED))
+		_dm_check_versions(cd, target);
 	*flags = _dm_flags;
 
 	if (target == DM_UNKNOWN &&
@@ -381,6 +421,7 @@ int dm_flags(struct crypt_device *cd, dm_target_type target, uint64_t *flags)
 		return 0;
 
 	if ((target == DM_CRYPT     && _dm_crypt_checked) ||
+	    (target == DM_INLINECRYPT && _dm_inlinecrypt_checked) ||
 	    (target == DM_VERITY    && _dm_verity_checked) ||
 	    (target == DM_INTEGRITY && _dm_integrity_checked) ||
 	    (target == DM_ZERO      && _dm_zero_checked) ||
@@ -414,7 +455,9 @@ void dm_backend_exit(struct crypt_device *cd)
 static int dm_init_context(struct crypt_device *cd, dm_target_type target)
 {
 	_context = cd;
-	if (!_dm_check_versions(cd, target)) {
+	if (!_dm_check_versions(cd, target) ||
+	    (target == DM_INLINECRYPT && !_dm_inlinecrypt_checked &&
+	     (!_dm_check_versions(cd, target) || !_dm_inlinecrypt_checked))) {
 		if (getuid() || geteuid())
 			log_err(cd, _("Cannot initialize device-mapper, "
 				      "running as non-root user."));
@@ -647,6 +690,55 @@ out:
 	return params;
 }
 
+static char *get_dm_inlinecrypt_params(const struct dm_target *tgt, uint32_t flags)
+{
+	int r, max_size, keystr_len;
+	char *params = NULL, *keystr = NULL;
+
+	if (!tgt || !tgt->u.crypt.vk ||
+	    crypt_volume_key_get_type(tgt->u.crypt.vk) != VOLUME_KEY_HW_WRAPPED_EPHEMERAL)
+		return NULL;
+
+	if (flags & CRYPT_ACTIVATE_KEYRING_KEY) {
+		if (!crypt_volume_key_description(tgt->u.crypt.vk))
+			return NULL;
+		keystr_len = strlen(crypt_volume_key_description(tgt->u.crypt.vk)) +
+			int_log10(crypt_volume_key_length(tgt->u.crypt.vk)) + 18;
+		keystr = crypt_safe_alloc(keystr_len);
+		if (!keystr)
+			return NULL;
+		r = snprintf(keystr, keystr_len, ":%zu:logon:%s",
+			crypt_volume_key_length(tgt->u.crypt.vk),
+			crypt_volume_key_description(tgt->u.crypt.vk));
+		if (r < 0 || r >= keystr_len)
+			goto out;
+	} else
+		keystr = crypt_bytes_to_hex(crypt_volume_key_length(tgt->u.crypt.vk),
+			crypt_volume_key_get_key(tgt->u.crypt.vk));
+
+	if (!keystr)
+		return NULL;
+
+	max_size = strlen(tgt->u.crypt.cipher) + strlen(keystr) +
+		strlen(device_block_path(tgt->data_device)) + 192;
+	params = crypt_safe_alloc(max_size);
+	if (!params)
+		goto out;
+
+	r = dm_inlinecrypt_params_format(params, max_size,
+		tgt->u.crypt.cipher, keystr, tgt->u.crypt.iv_offset,
+		device_block_path(tgt->data_device), tgt->u.crypt.offset,
+		tgt->u.crypt.sector_size, DM_INLINECRYPT_KEY_HW_WRAPPED,
+		flags & CRYPT_ACTIVATE_ALLOW_DISCARDS);
+	if (r < 0) {
+		crypt_safe_free(params);
+		params = NULL;
+	}
+out:
+	crypt_safe_free(keystr);
+	return params;
+}
+
 /* https://gitlab.com/cryptsetup/cryptsetup/wikis/DMVerity */
 static char *get_dm_verity_params(const struct dm_target *tgt, uint32_t flags)
 {
@@ -806,7 +898,9 @@ static char *get_dm_integrity_params(const struct dm_target *tgt, uint32_t flags
 			hexkey = NULL;
 
 		r = snprintf(integrity, max_integrity, " internal_hash:%s%s%s",
-			 tgt->u.integrity.integrity, hexkey ? ":" : "", hexkey ?: "");
+			 tgt->u.integrity.integrity,
+			 hexkey || tgt->u.integrity.key_wiped ? ":" : "",
+			 tgt->u.integrity.key_wiped ? "-" : hexkey ?: "");
 		crypt_safe_free(hexkey);
 		if (r < 0 || r >= max_integrity)
 			goto out;
@@ -1233,6 +1327,9 @@ static int _add_dm_targets(struct dm_task *dmt, struct crypt_dm_active_device *d
 		case DM_CRYPT:
 			target = DM_CRYPT_TARGET;
 			break;
+		case DM_INLINECRYPT:
+			target = DM_INLINECRYPT_TARGET;
+			break;
 		case DM_VERITY:
 			target = DM_VERITY_TARGET;
 			break;
@@ -1277,6 +1374,8 @@ static int _create_dm_targets_params(struct crypt_dm_active_device *dmd)
 	do {
 		if (tgt->type == DM_CRYPT)
 			tgt->params = get_dm_crypt_params(tgt, dmd->flags);
+		else if (tgt->type == DM_INLINECRYPT)
+			tgt->params = get_dm_inlinecrypt_params(tgt, dmd->flags);
 		else if (tgt->type == DM_VERITY)
 			tgt->params = get_dm_verity_params(tgt, dmd->flags);
 		else if (tgt->type == DM_INTEGRITY)
@@ -1567,6 +1666,7 @@ static void _dm_target_free_query_path(struct crypt_device *cd, struct dm_target
 {
 	switch(tgt->type) {
 	case DM_CRYPT:
+	case DM_INLINECRYPT:
 		crypt_free_volume_key(tgt->u.crypt.vk);
 		free(CONST_CAST(void*)tgt->u.crypt.cipher);
 		break;
@@ -1610,7 +1710,7 @@ static void _dm_target_erase(struct crypt_device *cd, struct dm_target *tgt)
 	if (tgt->direction == TARGET_QUERY)
 		_dm_target_free_query_path(cd, tgt);
 
-	if (tgt->type == DM_CRYPT)
+	if (tgt->type == DM_CRYPT || tgt->type == DM_INLINECRYPT)
 		free(CONST_CAST(void*)tgt->u.crypt.integrity);
 }
 
@@ -1906,6 +2006,7 @@ static int dm_status_dmi(const char *name, struct dm_info *dmi,
 
 	/* for target == NULL check all supported */
 	if (!target && (strcmp(target_type, DM_CRYPT_TARGET) &&
+			strcmp(target_type, DM_INLINECRYPT_TARGET) &&
 			strcmp(target_type, DM_VERITY_TARGET) &&
 			strcmp(target_type, DM_INTEGRITY_TARGET) &&
 			strcmp(target_type, DM_LINEAR_TARGET) &&
@@ -2230,6 +2331,102 @@ static int _dm_target_query_crypt(struct crypt_device *cd, uint64_t get_flags,
 err:
 	free(cipher);
 	free(integrity);
+	device_free(cd, data_device);
+	crypt_safe_free(key);
+	crypt_free_volume_key(vk);
+	return r;
+}
+
+static int _dm_target_query_inlinecrypt(struct crypt_device *cd, uint64_t get_flags,
+					char *params, struct dm_target *tgt,
+					uint32_t *act_flags)
+{
+	struct dm_inlinecrypt_params parsed = {};
+	char *key_arg = NULL;
+	char *arg, *endp, *key_desc, keyring[64];
+	struct device *data_device = NULL;
+	struct volume_key *vk = NULL;
+	volume_key_type key_type;
+	char *cipher = NULL, *key = NULL;
+	size_t key_size = 0;
+	int r = -EINVAL;
+
+	tgt->type = DM_INLINECRYPT;
+	tgt->direction = TARGET_QUERY;
+
+	r = dm_inlinecrypt_params_parse(params, &parsed);
+	key_arg = parsed.key;
+	if (r < 0)
+		goto err;
+
+	key_type = parsed.key_type == DM_INLINECRYPT_KEY_HW_WRAPPED ?
+		VOLUME_KEY_HW_WRAPPED_EPHEMERAL : VOLUME_KEY_RAW;
+	tgt->u.crypt.iv_offset = parsed.iv_offset;
+	tgt->u.crypt.offset = parsed.data_offset;
+	tgt->u.crypt.sector_size = parsed.sector_size;
+	if (parsed.allow_discards)
+		*act_flags |= CRYPT_ACTIVATE_ALLOW_DISCARDS;
+	if (parsed.iv_large_sectors)
+		*act_flags |= CRYPT_ACTIVATE_IV_LARGE_SECTORS;
+
+	if (get_flags & DM_ACTIVE_DEVICE) {
+		arg = crypt_lookup_dev(parsed.device);
+		r = device_alloc(cd, &data_device, arg);
+		free(arg);
+		if (r < 0 && r != -ENOTBLK)
+			goto err;
+	}
+
+	if (key_arg[0] == ':') {
+		*act_flags |= CRYPT_ACTIVATE_KEYRING_KEY;
+		if (sscanf(key_arg + 1, "%zu", &key_size) != 1)
+			goto err;
+	} else
+		key_size = strlen(key_arg) / 2;
+
+	if (get_flags & DM_ACTIVE_CRYPT_KEYSIZE) {
+		vk = crypt_alloc_volume_key_typed(key_size, NULL, key_type);
+		if (!vk) {
+			r = -ENOMEM;
+			goto err;
+		}
+
+		if (get_flags & DM_ACTIVE_CRYPT_KEY) {
+			if (key_arg[0] == ':') {
+				endp = strchr(key_arg + 1, ':');
+				key_desc = endp ? strchr(endp + 1, ':') : NULL;
+				if (!endp || !key_desc || (size_t)(key_desc - endp) > sizeof(keyring))
+					goto err;
+				memcpy(keyring, endp + 1, key_desc - endp - 1);
+				keyring[key_desc - endp - 1] = '\0';
+				r = crypt_volume_key_set_description(vk, key_desc + 1,
+					key_type_by_name(keyring));
+				if (r < 0)
+					goto err;
+			} else if (key_size) {
+				r = crypt_hex_to_bytes(key_arg, &key, 1);
+				if (r < 0 || (size_t)r != key_size)
+					goto err;
+				crypt_volume_key_pass_safe_alloc(vk, VOIDP_CAST(void **)&key);
+			}
+		}
+	}
+
+	cipher = strdup(parsed.cipher);
+	if (!cipher) {
+		r = -ENOMEM;
+		goto err;
+	}
+
+	memset(key_arg, 0, strlen(key_arg));
+	tgt->u.crypt.cipher = cipher;
+	tgt->u.crypt.vk = vk;
+	tgt->data_device = data_device;
+	return 0;
+err:
+	if (key_arg)
+		memset(key_arg, 0, strlen(key_arg));
+	free(cipher);
 	device_free(cd, data_device);
 	crypt_safe_free(key);
 	crypt_free_volume_key(vk);
@@ -2609,7 +2806,9 @@ static int _dm_target_query_integrity(struct crypt_device *cd,
 				}
 			}
 
-			if (str) {
+			if (str && !strcmp(str, "-")) {
+				tgt->u.integrity.key_wiped = true;
+			} else if (str) {
 				len = crypt_hex_to_bytes(str, &str2, 1);
 				if (len < 0) {
 					r = len;
@@ -2822,6 +3021,8 @@ static int dm_target_query(struct crypt_device *cd, struct dm_target *tgt, const
 
 	if (!strcmp(target_type, DM_CRYPT_TARGET))
 		r = _dm_target_query_crypt(cd, get_flags, params, tgt, act_flags);
+	else if (!strcmp(target_type, DM_INLINECRYPT_TARGET))
+		r = _dm_target_query_inlinecrypt(cd, get_flags, params, tgt, act_flags);
 	else if (!strcmp(target_type, DM_VERITY_TARGET))
 		r = _dm_target_query_verity(cd, get_flags, params, tgt, act_flags);
 	else if (!strcmp(target_type, DM_INTEGRITY_TARGET))
@@ -3100,7 +3301,8 @@ out:
 	return r;
 }
 
-int dm_suspend_device(struct crypt_device *cd, const char *name, uint64_t dmflags)
+int dm_suspend_device(struct crypt_device *cd, const char *name, uint64_t dmflags,
+		      dm_target_type target)
 {
 	uint64_t dmt_flags;
 	int r = -ENOTSUP;
@@ -3109,10 +3311,16 @@ int dm_suspend_device(struct crypt_device *cd, const char *name, uint64_t dmflag
 		return r;
 
 	if (dmflags & DM_SUSPEND_WIPE_KEY) {
-		if (dm_flags(cd, DM_CRYPT, &dmt_flags))
+		if (dm_flags(cd, target, &dmt_flags))
 			goto out;
 
-		if (!(dmt_flags & DM_KEY_WIPE_SUPPORTED))
+		if (target == DM_CRYPT && !(dmt_flags & DM_KEY_WIPE_SUPPORTED))
+			goto out;
+		if (target == DM_INLINECRYPT &&
+		    !(dmt_flags & DM_INLINECRYPT_KEY_WIPE_SUPPORTED))
+			goto out;
+		if (target == DM_INTEGRITY &&
+		    !(dmt_flags & DM_INTEGRITY_KEY_WIPE_SUPPORTED))
 			goto out;
 	}
 
@@ -3149,17 +3357,24 @@ int dm_resume_device(struct crypt_device *cd, const char *name, uint64_t dmflags
 }
 
 int dm_resume_and_reinstate_key(struct crypt_device *cd, const char *name,
-				const struct volume_key *vk)
+				const struct volume_key *vk, dm_target_type target)
 {
 	uint64_t dmt_flags;
 	int msg_size;
 	char *msg = NULL, *key = NULL;
 	int r = -ENOTSUP;
 
-	if (dm_init_context(cd, DM_CRYPT) || dm_flags(cd, DM_CRYPT, &dmt_flags))
+	if (dm_init_context(cd, target) || dm_flags(cd, target, &dmt_flags))
 		return -ENOTSUP;
 
-	if (!(dmt_flags & DM_KEY_WIPE_SUPPORTED))
+	if ((target == DM_CRYPT && !(dmt_flags & DM_KEY_WIPE_SUPPORTED)) ||
+	    (target == DM_INLINECRYPT &&
+	     !(dmt_flags & DM_INLINECRYPT_KEY_WIPE_SUPPORTED)) ||
+	    (target == DM_INTEGRITY &&
+	     !(dmt_flags & DM_INTEGRITY_KEY_WIPE_SUPPORTED)))
+		goto out;
+
+	if (target == DM_INTEGRITY && crypt_volume_key_description(vk))
 		goto out;
 
 	if (!crypt_volume_key_length(vk))
@@ -3195,8 +3410,12 @@ int dm_resume_and_reinstate_key(struct crypt_device *cd, const char *name,
 		r = -EINVAL;
 		goto out;
 	}
-	if (!_dm_message(name, msg) ||
-	    _dm_resume_device(name, 0)) {
+	if (!_dm_message(name, msg)) {
+		r = -EINVAL;
+		goto out;
+	}
+	if (_dm_resume_device(name, 0)) {
+		_dm_message(name, "key wipe");
 		r = -EINVAL;
 		goto out;
 	}
@@ -3234,19 +3453,23 @@ char *dm_get_active_iname(struct crypt_device *cd, const char *name)
 {
 	struct crypt_dm_active_device dmd = {}, dmdi = {};
 	struct dm_target *tgt = &dmd.segment, *tgti = &dmdi.segment;
+	const char *dependency_path;
 	char *ipath = NULL, *iname = NULL, *ret_iname = NULL;
+	bool upper_integrity;
 	struct stat st;
 
 	if (!name)
 		return NULL;
 
-	if (dm_query_device(cd, name, DM_ACTIVE_UUID, &dmd) < 0)
+	if (dm_query_device(cd, name, DM_ACTIVE_UUID | DM_ACTIVE_DEVICE, &dmd) < 0)
 		return NULL;
 
 	if (!single_segment(&dmd))
 		goto out;
 
-	if (tgt->type != DM_CRYPT || tgt->u.crypt.tag_size == 0)
+	upper_integrity = tgt->type == DM_INTEGRITY;
+	if (!upper_integrity &&
+	    (tgt->type != DM_CRYPT || tgt->u.crypt.tag_size == 0))
 		goto out;
 
 	if (dm_get_iname(name, &iname, false) < 0)
@@ -3255,14 +3478,27 @@ char *dm_get_active_iname(struct crypt_device *cd, const char *name)
 	if (dm_get_iname(name, &ipath, true) < 0)
 		goto out;
 
-	if (stat(ipath, &st) < 0 || !S_ISBLK(st.st_mode))
-		goto out;
+	if (stat(ipath, &st) < 0 || !S_ISBLK(st.st_mode) ||
+	    dm_query_device(cd, iname, DM_ACTIVE_UUID, &dmdi) < 0) {
+		/*
+		 * A deferred remove may drop the private companion's name once it
+		 * is suspended, while the upper mapping still keeps the device
+		 * alive.  Use the actual table dependency so a later resume can
+		 * address the anonymous dm device through /dev/dm-N.
+		 */
+		free(iname);
+		iname = NULL;
+		dependency_path = device_path(tgt->data_device);
+		if (!dependency_path || !(iname = strdup(dependency_path)))
+			goto out;
 
-	if (dm_query_device(cd, iname, DM_ACTIVE_UUID, &dmdi) < 0)
-		goto out;
+		if (dm_query_device(cd, iname, DM_ACTIVE_UUID, &dmdi) < 0)
+			goto out;
+	}
 
 	if (single_segment(&dmdi) &&
-	    tgti->type == DM_INTEGRITY &&
+	    ((upper_integrity && tgti->type == DM_INLINECRYPT) ||
+	     (!upper_integrity && tgti->type == DM_INTEGRITY)) &&
 	    dm_uuid_integrity_cmp(dmd.uuid, dmdi.uuid) == 0) {
 		ret_iname = iname;
 		iname = NULL;
@@ -3404,6 +3640,28 @@ int dm_crypt_target_set(struct dm_target *tgt, uint64_t seg_offset, uint64_t seg
 	tgt->u.crypt.tag_size = tag_size;
 	tgt->u.crypt.sector_size = sector_size;
 	tgt->u.crypt.integrity_key_size = integrity_key_size;
+
+	return 0;
+}
+
+int dm_inlinecrypt_target_set(struct dm_target *tgt, uint64_t seg_offset, uint64_t seg_size,
+	struct device *data_device, struct volume_key *vk, const char *cipher,
+	uint64_t iv_offset, uint64_t data_offset, uint32_t sector_size)
+{
+	if (!tgt || !data_device || !vk || !cipher ||
+	    crypt_volume_key_get_type(vk) != VOLUME_KEY_HW_WRAPPED_EPHEMERAL)
+		return -EINVAL;
+
+	tgt->data_device = data_device;
+	tgt->type = DM_INLINECRYPT;
+	tgt->direction = TARGET_SET;
+	tgt->u.crypt.vk = vk;
+	tgt->offset = seg_offset;
+	tgt->size = seg_size;
+	tgt->u.crypt.cipher = cipher;
+	tgt->u.crypt.iv_offset = iv_offset;
+	tgt->u.crypt.offset = data_offset;
+	tgt->u.crypt.sector_size = sector_size;
 
 	return 0;
 }

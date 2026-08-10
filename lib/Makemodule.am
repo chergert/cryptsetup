@@ -58,6 +58,8 @@ libcryptsetup_la_SOURCES = \
 	lib/utils_keyring.h		\
 	lib/utils_device_locking.c	\
 	lib/utils_device_locking.h	\
+	lib/utils_dm_inlinecrypt.c	\
+	lib/utils_dm_inlinecrypt.h	\
 	lib/utils_pbkdf.c		\
 	lib/utils_safe_memory.c		\
 	lib/utils_storage_wrappers.c	\
@@ -65,6 +67,8 @@ libcryptsetup_la_SOURCES = \
 	lib/libdevmapper.c		\
 	lib/utils_dm.h			\
 	lib/volumekey.c			\
+	lib/hw_wrapped_key.c		\
+	lib/hw_wrapped_key.h		\
 	lib/random.c			\
 	lib/crypt_plain.c		\
 	lib/integrity/integrity.h	\

@@ -50,18 +50,28 @@ struct luks2_reencrypt;
 struct volume_key;
 
 typedef enum {
+	VOLUME_KEY_RAW = 0,
+	VOLUME_KEY_HW_WRAPPED_LONG_TERM,
+	VOLUME_KEY_HW_WRAPPED_EPHEMERAL
+} volume_key_type;
+
+typedef enum {
 	KEY_QUALITY_KEY = 0,
 	KEY_QUALITY_NORMAL,
 	KEY_QUALITY_EMPTY
 } key_quality_info;
 
 struct volume_key *crypt_alloc_volume_key(size_t keylength, const char *key);
+struct volume_key *crypt_alloc_volume_key_typed(size_t keylength, const char *key,
+						volume_key_type type);
 struct volume_key *crypt_alloc_volume_key_by_safe_alloc(void **safe_alloc);
 struct volume_key *crypt_generate_volume_key(struct crypt_device *cd, size_t keylength,
 					     key_quality_info quality);
 void crypt_free_volume_key(struct volume_key *vk);
 const char *crypt_volume_key_get_key(const struct volume_key *vk);
 size_t crypt_volume_key_length(const struct volume_key *vk);
+volume_key_type crypt_volume_key_get_type(const struct volume_key *vk);
+void crypt_volume_key_set_type(struct volume_key *vk, volume_key_type type);
 int crypt_volume_key_set_description(struct volume_key *key,
 				     const char *key_description, key_type_t keyring_key_type);
 int crypt_volume_key_set_description_by_name(struct volume_key *vk, const char *key_name);
@@ -150,6 +160,13 @@ int create_or_reload_device(struct crypt_device *cd, const char *name,
 int create_or_reload_device_with_integrity(struct crypt_device *cd, const char *name,
 		     const char *type, struct crypt_dm_active_device *dmd,
 		     struct crypt_dm_active_device *dmdi);
+
+int create_or_reload_device_with_upper_integrity(struct crypt_device *cd,
+		     const char *name, const char *type,
+		     struct crypt_dm_active_device *inline_dmd,
+		     const struct crypt_params_integrity *integrity_params,
+		     struct volume_key *integrity_key,
+		     uint64_t expected_data_sectors);
 
 /* Receive backend devices from context helpers */
 struct device *crypt_metadata_device(struct crypt_device *cd);

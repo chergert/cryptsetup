@@ -56,6 +56,12 @@ int crypt_hmac_write(struct crypt_hmac *ctx, const char *buffer, size_t length);
 int crypt_hmac_final(struct crypt_hmac *ctx, char *buffer, size_t length);
 void crypt_hmac_destroy(struct crypt_hmac *ctx);
 
+/* HKDF (RFC 5869) */
+int crypt_hkdf(const char *hash, const char *secret, size_t secret_size,
+	       const char *salt, size_t salt_size,
+	       const char *info, size_t info_size,
+	       char *key, size_t key_size);
+
 /* RNG (if fips parameter set, must provide FIPS compliance) */
 enum { CRYPT_RND_NORMAL = 0, CRYPT_RND_KEY = 1, CRYPT_RND_SALT = 2 };
 int crypt_backend_rng(char *buffer, size_t length, int quality, int fips);

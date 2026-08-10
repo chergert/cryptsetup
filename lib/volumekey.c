@@ -15,6 +15,7 @@
 
 struct volume_key {
 	int id;
+	volume_key_type type;
 	size_t keylength; /* length in bytes */
 	const char *key_description; /* keyring key name/description */
 	key_type_t keyring_key_type; /* kernel keyring key type */
@@ -23,7 +24,8 @@ struct volume_key {
 	char *key;
 };
 
-struct volume_key *crypt_alloc_volume_key(size_t keylength, const char *key)
+struct volume_key *crypt_alloc_volume_key_typed(size_t keylength, const char *key,
+						volume_key_type type)
 {
 	struct volume_key *vk;
 
@@ -35,6 +37,7 @@ struct volume_key *crypt_alloc_volume_key(size_t keylength, const char *key)
 		return NULL;
 
 	vk->keyring_key_type = INVALID_KEY;
+	vk->type = type;
 	vk->key_id = -1;
 	vk->keylength = keylength;
 	vk->id = KEY_NOT_VERIFIED;
@@ -50,6 +53,11 @@ struct volume_key *crypt_alloc_volume_key(size_t keylength, const char *key)
 	}
 
 	return vk;
+}
+
+struct volume_key *crypt_alloc_volume_key(size_t keylength, const char *key)
+{
+	return crypt_alloc_volume_key_typed(keylength, key, VOLUME_KEY_RAW);
 }
 
 struct volume_key *crypt_alloc_volume_key_by_safe_alloc(void **safe_alloc)
@@ -98,6 +106,20 @@ size_t crypt_volume_key_length(const struct volume_key *vk)
 	assert(vk);
 
 	return vk->keylength;
+}
+
+volume_key_type crypt_volume_key_get_type(const struct volume_key *vk)
+{
+	assert(vk);
+
+	return vk->type;
+}
+
+void crypt_volume_key_set_type(struct volume_key *vk, volume_key_type type)
+{
+	assert(vk);
+
+	vk->type = type;
 }
 
 int crypt_volume_key_set_description(struct volume_key *vk,

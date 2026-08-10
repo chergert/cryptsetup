@@ -67,8 +67,11 @@ static inline uint64_t act2dmflags(uint64_t act_flags)
 #define DM_CRYPT_INTEGRITY_KEY_SIZE_OPT_SUPPORTED (UINT64_C(1) << 30) /* dm-crypt support for integrity_key_size option */
 #define DM_VERITY_ERROR_AS_CORRUPTION_SUPPORTED (UINT64_C(1) << 31) /* dm-verity restart/panic on corruption supported */
 #define DM_INTEGRITY_INLINE_MODE_SUPPORTED (UINT64_C(1) << 32) /* dm-integrity inline mode supported */
+#define DM_INLINECRYPT_SUPPORTED (UINT64_C(1) << 33) /* dm-inlinecrypt target supported */
+#define DM_INLINECRYPT_KEY_WIPE_SUPPORTED (UINT64_C(1) << 34) /* dm-inlinecrypt key wipe/set messages */
+#define DM_INTEGRITY_KEY_WIPE_SUPPORTED (UINT64_C(1) << 35) /* dm-integrity key wipe/set messages */
 
-typedef enum { DM_CRYPT = 0, DM_VERITY, DM_INTEGRITY, DM_LINEAR, DM_ERROR, DM_ZERO, DM_UNKNOWN } dm_target_type;
+typedef enum { DM_CRYPT = 0, DM_INLINECRYPT, DM_VERITY, DM_INTEGRITY, DM_LINEAR, DM_ERROR, DM_ZERO, DM_UNKNOWN } dm_target_type;
 enum tdirection { TARGET_EMPTY = 0, TARGET_SET, TARGET_QUERY };
 
 int dm_flags(struct crypt_device *cd, dm_target_type target, uint64_t *flags);
@@ -147,6 +150,7 @@ struct dm_target {
 		bool fix_padding;
 		bool fix_hmac;
 		bool legacy_recalc;
+		bool key_wiped;
 	} integrity;
 	struct {
 		uint64_t offset;
@@ -185,6 +189,9 @@ int dm_crypt_target_set(struct dm_target *tgt, uint64_t seg_offset, uint64_t seg
 	uint64_t iv_offset, uint64_t data_offset,
 	const char *integrity, uint32_t integrity_key_size, uint32_t tag_size,
 	uint32_t sector_size);
+int dm_inlinecrypt_target_set(struct dm_target *tgt, uint64_t seg_offset, uint64_t seg_size,
+	struct device *data_device, struct volume_key *vk, const char *cipher,
+	uint64_t iv_offset, uint64_t data_offset, uint32_t sector_size);
 int dm_verity_target_set(struct dm_target *tgt, uint64_t seg_offset, uint64_t seg_size,
 	struct device *data_device, struct device *hash_device, struct device *fec_device,
 	const char *root_hash, uint32_t root_hash_size, const char* root_hash_sig_key_desc,
@@ -214,10 +221,11 @@ int dm_create_device(struct crypt_device *cd, const char *name,
 		     const char *type, struct crypt_dm_active_device *dmd);
 int dm_reload_device(struct crypt_device *cd, const char *name,
 		     struct crypt_dm_active_device *dmd, uint64_t dmflags, unsigned resume);
-int dm_suspend_device(struct crypt_device *cd, const char *name, uint64_t dmflags);
+int dm_suspend_device(struct crypt_device *cd, const char *name, uint64_t dmflags,
+		      dm_target_type target);
 int dm_resume_device(struct crypt_device *cd, const char *name, uint64_t dmflags);
 int dm_resume_and_reinstate_key(struct crypt_device *cd, const char *name,
-				const struct volume_key *vk);
+				const struct volume_key *vk, dm_target_type target);
 int dm_error_device(struct crypt_device *cd, const char *name);
 int dm_clear_device(struct crypt_device *cd, const char *name);
 int dm_cancel_deferred_removal(const char *name);

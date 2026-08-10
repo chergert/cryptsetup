@@ -17,6 +17,7 @@ libcrypto_backend_sources = files(
     'crc32.c',
     'crypto_cipher_kernel.c',
     'crypto_storage.c',
+	'hkdf.c',
     'pbkdf_check.c',
     'utf8.c',
 )
