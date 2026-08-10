@@ -290,13 +290,12 @@ void hw_wrapped_integrity_params_init(struct crypt_params_integrity *params)
 {
 	assert(params);
 
-	*params = (struct crypt_params_integrity) {
-		.journal_size = HW_WRAPPED_INTEGRITY_JOURNAL_SIZE,
-		.tag_size = HW_WRAPPED_INTEGRITY_TAG_SIZE,
-		.sector_size = HW_WRAPPED_INTEGRITY_SECTOR_SIZE,
-		.integrity = HW_WRAPPED_INTEGRITY_ALGORITHM,
-		.integrity_key_size = HW_WRAPPED_INTEGRITY_KEY_SIZE,
-	};
+	memset(params, 0, sizeof(*params));
+	params->journal_size = HW_WRAPPED_INTEGRITY_JOURNAL_SIZE;
+	params->tag_size = HW_WRAPPED_INTEGRITY_TAG_SIZE;
+	params->sector_size = HW_WRAPPED_INTEGRITY_SECTOR_SIZE;
+	params->integrity = HW_WRAPPED_INTEGRITY_ALGORITHM;
+	params->integrity_key_size = HW_WRAPPED_INTEGRITY_KEY_SIZE;
 }
 
 int hw_wrapped_integrity_check_dm_support(struct crypt_device *cd)

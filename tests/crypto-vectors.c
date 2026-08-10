@@ -1666,6 +1666,57 @@ static void __attribute__((noreturn)) exit_test(const char *msg, int r)
 	exit(r);
 }
 
+static int hkdf_test(void)
+{
+	static const unsigned char ikm[22] = {
+		0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+		0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+		0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+	};
+	static const unsigned char salt[13] = {
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+		0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+	};
+	static const unsigned char info[10] = {
+		0xf0, 0xf1, 0xf2, 0xf3, 0xf4,
+		0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+	};
+	static const unsigned char expected[32] = {
+		0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a,
+		0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f, 0x2a,
+		0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c,
+		0x5d, 0xb0, 0x2d, 0x56, 0xec, 0xc4, 0xc5, 0xbf,
+	};
+	unsigned char output[sizeof(expected)];
+	unsigned int i;
+
+	printf("HKDF sha256: ");
+	if (crypt_hkdf("sha256", (const char *)ikm, sizeof(ikm),
+		       (const char *)salt, sizeof(salt),
+		       (const char *)info, sizeof(info),
+		       (char *)output, sizeof(output)) ||
+	    memcmp(output, expected, sizeof(output))) {
+		printf("[FAILED]\n");
+		return EXIT_FAILURE;
+	}
+
+	memset(output, 0xa5, sizeof(output));
+	if (crypt_hkdf("not-a-hash", (const char *)ikm, sizeof(ikm),
+		       (const char *)salt, sizeof(salt), NULL, 0,
+		       (char *)output, sizeof(output)) != -EINVAL) {
+		printf("[FAILED invalid hash]\n");
+		return EXIT_FAILURE;
+	}
+	for (i = 0; i < sizeof(output); i++)
+		if (output[i]) {
+			printf("[FAILED output wipe]\n");
+			return EXIT_FAILURE;
+		}
+
+	printf("[OK]\n");
+	return EXIT_SUCCESS;
+}
+
 int main(__attribute__ ((unused)) int argc, __attribute__ ((unused))char *argv[])
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1690,6 +1741,9 @@ int main(__attribute__ ((unused)) int argc, __attribute__ ((unused))char *argv[]
 
 	if (hmac_test())
 		exit_test("HMAC test failed.", EXIT_FAILURE);
+
+	if (hkdf_test())
+		exit_test("HKDF test failed.", EXIT_FAILURE);
 
 	if (cipher_test())
 		exit_test("CIPHER test failed.", EXIT_FAILURE);

@@ -1,0 +1,112 @@
+LUKS2 hardware-wrapped keys with dm-inlinecrypt
+================================================
+
+This extension stores an opaque, long-term hardware-wrapped volume key in
+normal LUKS2 keyslots.  The plaintext key is not recoverable from that blob.
+Before activation, libcryptsetup asks the data device to convert the long-term
+blob into an ephemeral wrapped key and passes only the ephemeral form to the
+dm-inlinecrypt target.
+
+The base data encryption profile is aes-xts-plain64 with a 512, 1024, 2048,
+or 4096 byte encryption sector.  A second, deliberately fixed profile adds
+journaled dm-integrity above dm-inlinecrypt.  It uses a 4096-byte integrity
+block, 32-byte internal hmac(sha256) tags, colocated metadata, a 32 MiB
+journal, fix_padding, fix_hmac, and optional discard pass-through.  Separate
+journal encryption and journal MAC are not used.  Other integrity profiles
+and online reencryption remain unsupported.
+
+API sequence
+------------
+
+1. Initialize a crypt_device on the data device.
+2. Call crypt_hw_wrapped_key_generate(), or import existing raw key material
+   with crypt_hw_wrapped_key_import().  The returned opaque blob is allocated
+   with crypt_safe_alloc() and must be released with crypt_safe_free().
+3. Call crypt_hw_wrapped_key_derive_secret() when a separate software key is
+   needed.  The returned 32-byte secret is cryptographically isolated from the
+   inline data-encryption key, is allocated with crypt_safe_alloc(), and must be
+   released with crypt_safe_free().
+4. Pass the blob to crypt_format_luks2_hw_wrapped().
+5. Add LUKS2 keyslots in the normal way with
+   crypt_keyslot_add_by_volume_key().  The wrapped blob is the volume key.
+
+After formatting, the normal LUKS2 activation, volume-key retrieval,
+deactivation, suspend, and resume APIs are used.  Activation automatically
+prepares the ephemeral key and creates a dm-inlinecrypt mapping.  For the
+integrity profile it first derives a separate 32-byte key with HKDF-SHA256,
+using the hardware-derived software secret as input key material, the binary
+LUKS UUID as salt, and ``cryptsetup dm-integrity internal-hmac v1`` as the info
+string.  It creates dm-inlinecrypt across the complete LUKS2 data area first,
+then creates dm-integrity on that mapping.  The exported mapping is therefore
+dm-integrity, backed by dm-inlinecrypt.  Integrity authenticates filesystem
+plaintext, while the lower inline-encryption layer encrypts the data, tags,
+superblock, and journal before they reach the physical device.
+
+The initial interface is library-only.  No general cryptsetup command-line
+mode is provided for generating/importing opaque blobs or formatting this
+profile: device selection, blob custody, recovery policy, and capability
+diagnostics need to be coordinated by the platform provisioner.  Factory and
+system-management tooling should use the APIs above.  A CLI can be added later
+if hardware discovery and a safe, interoperable provisioning workflow are
+standardized.
+
+On-disk metadata
+----------------
+
+The default crypt segment contains:
+
+    "key_type": "hw-wrapped"
+
+and the config mandatory-requirements array contains:
+
+    "hw-wrapped-key"
+
+Both fields are required together.  This makes older libcryptsetup versions
+fail closed rather than treating the opaque blob as a normal dm-crypt key.
+
+The protected profile additionally stores this integrity object:
+
+    "integrity": {
+        "type": "hmac(sha256)",
+        "key_size": 32,
+        "journal_encryption": "none",
+        "journal_integrity": "none",
+        "mode": "internal-hash"
+    }
+
+and adds the version-1 mandatory requirement:
+
+    "hw-wrapped-key-integrity"
+
+The requirement implies the fixed journal and geometry above.  The mode and
+both hardware-wrapped requirements must match the segment exactly; malformed,
+downgraded, or partially understood combinations are rejected.
+
+Kernel requirements
+-------------------
+
+The data device must implement BLKCRYPTOIMPORTKEY, BLKCRYPTOGENERATEKEY,
+BLKCRYPTOPREPAREKEY, and BLKCRYPTODERIVESECRET. Device-mapper must provide
+dm-inlinecrypt version 1.0 or newer with hardware-wrapped-key support.
+
+dm-inlinecrypt version 1.1 or newer provides key wipe/set messages and supports
+normal libcryptsetup suspend and resume. Libcryptsetup returns -ENOTSUP without
+suspending a wrapped mapping when the installed target is older.
+
+The protected profile also requires dm-integrity version 1.15 or newer for
+key wipe/set, plus fix_padding, fix_hmac, 4096-byte sectors, and discard
+support.  Suspend wipes the upper dm-integrity target before the lower
+dm-inlinecrypt target.  Resume rederives both keys, restores the lower
+inline-encryption key first, and then restores the upper integrity key.  If
+either restore fails, both mappings are returned to the
+securely suspended state.  dm-integrity table status represents a wiped key as
+``internal_hash:hmac(sha256):-``.
+
+The 32 MiB journal is permanently reserved for each protected device.  Tags
+consume an additional 32 bytes per 4096-byte data block, before alignment and
+interleave overhead.  Filesystem blocks provisioned by ext4 consume thin-pool
+data space in the usual way.
+
+Hardware-wrapped blobs are device-specific opaque data.  They must not be
+modified, truncated, interpreted as raw key bytes, or expected to work on a
+different storage device.

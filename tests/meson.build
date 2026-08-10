@@ -107,6 +107,23 @@ unit_utils_crypt_test = executable('unit-utils-crypt-test',
     ],
     include_directories: includes_lib)
 
+unit_dm_inlinecrypt_test = executable('unit-dm-inlinecrypt-test',
+    [
+        'unit-dm-inlinecrypt.c',
+        '../lib/utils_dm_inlinecrypt.c',
+    ],
+    c_args: [
+        '-DNO_CRYPTSETUP_PATH',
+    ],
+    include_directories: includes_lib)
+
+hw_wrapped_integration_test = executable('hw-wrapped-integration-test',
+    'hw-wrapped-integration.c',
+    dependencies: devmapper,
+    link_with: libcryptsetup,
+    c_args: ['-DNO_CRYPTSETUP_PATH'],
+    include_directories: includes_lib)
+
 unit_wipe = executable('unit-wipe',
     [
         'unit-wipe.c',
@@ -249,6 +266,19 @@ test('unit-utils-crypt-test',
     unit_utils_crypt_test,
     workdir: meson.current_build_dir(),
     timeout: 14400,
+    is_parallel: false,
+    suite: 'not-in-valgrind')
+test('unit-dm-inlinecrypt-test',
+    unit_dm_inlinecrypt_test,
+    workdir: meson.current_build_dir(),
+    timeout: 14400,
+    is_parallel: false,
+    suite: 'not-in-valgrind')
+
+test('hw-wrapped-integration-test',
+    hw_wrapped_integration_test,
+    workdir: meson.current_build_dir(),
+    timeout: 600,
     is_parallel: false,
     suite: 'not-in-valgrind')
 test('valg-unit-utils-crypt-test',

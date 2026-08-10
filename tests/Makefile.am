@@ -25,6 +25,7 @@ TESTS = 00modules-test \
 	fvault2-compat-test \
 	run-all-symbols \
 	unit-utils-crypt-test \
+	unit-dm-inlinecrypt-test \
 	unit-wipe-test \
 	reencryption-compat-test \
 	luks2-reencryption-test \
@@ -149,6 +150,11 @@ unit_utils_crypt_test_LDFLAGS = $(AM_LDFLAGS) -static
 unit_utils_crypt_test_CFLAGS = $(AM_CFLAGS) -I$(top_srcdir)/lib
 unit_utils_crypt_test_CPPFLAGS = $(AM_CPPFLAGS) -include config.h
 
+unit_dm_inlinecrypt_test_SOURCES = unit-dm-inlinecrypt.c ../lib/utils_dm_inlinecrypt.c ../lib/utils_dm_inlinecrypt.h
+unit_dm_inlinecrypt_test_LDFLAGS = $(AM_LDFLAGS) -static
+unit_dm_inlinecrypt_test_CFLAGS = $(AM_CFLAGS) -I$(top_srcdir)/lib
+unit_dm_inlinecrypt_test_CPPFLAGS = $(AM_CPPFLAGS) -include config.h
+
 unit_wipe_SOURCES = unit-wipe.c
 unit_wipe_LDADD = ../libcryptsetup.la
 unit_wipe_LDFLAGS = $(AM_LDFLAGS) -static
@@ -167,7 +173,7 @@ all_symbols_test_LDFLAGS = $(AM_LDFLAGS) -ldl
 all_symbols_test_CFLAGS = $(AM_CFLAGS)
 all_symbols_test_CPPFLAGS = $(AM_CPPFLAGS) -D_GNU_SOURCE
 
-check_PROGRAMS = api-test api-test-2 differ crypto-check vectors-test unit-utils-io unit-utils-crypt-test unit-wipe all-symbols-test
+check_PROGRAMS = api-test api-test-2 differ crypto-check vectors-test unit-utils-io unit-utils-crypt-test unit-dm-inlinecrypt-test unit-wipe all-symbols-test
 
 check-programs: test-symbols-list.h $(check_PROGRAMS) fake_systemd_tpm_path.so
 

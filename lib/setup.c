@@ -4826,9 +4826,6 @@ static int resume_luks2_by_volume_key(struct crypt_device *cd,
 	use_keyring = crypt_use_keyring_for_vk(cd);
 
 	if (enc_type == CRYPT_INLINE_HW_WRAPPED) {
-		if (!kernel_keyring_support())
-			return -ENOTSUP;
-
 		crypt_volume_key_set_type(vk, VOLUME_KEY_HW_WRAPPED_LONG_TERM);
 		if (upper_integrity) {
 			r = hw_wrapped_key_derive_integrity_key(cd, vk, LUKS_UUID(cd),
@@ -4841,7 +4838,7 @@ static int resume_luks2_by_volume_key(struct crypt_device *cd,
 			goto out;
 		crypt_volume_key_set_id(runtime_key, digest);
 		p_crypt = runtime_key;
-		use_keyring = true;
+		use_keyring = kernel_keyring_support();
 	}
 
 	if (enc_type == CRYPT_OPAL_HW_ONLY || enc_type == CRYPT_SW_AND_OPAL_HW) {

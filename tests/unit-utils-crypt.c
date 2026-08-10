@@ -5,6 +5,7 @@
  * Copyright (C) 2022-2026 Milan Broz
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -213,6 +214,32 @@ static int test_hex_conversion(void)
 	return EXIT_SUCCESS;
 }
 
+static int test_hw_wrapped_key_api(void)
+{
+	char *wrapped_key = NULL;
+	char *secret = NULL;
+	size_t wrapped_key_size = 0;
+	size_t secret_size = 0;
+
+	printf("HW-WRAPPED-KEY-API:");
+	if (crypt_hw_wrapped_key_generate(NULL, &wrapped_key, &wrapped_key_size) != -EINVAL ||
+	    crypt_hw_wrapped_key_import(NULL, "raw key material", 16,
+					&wrapped_key, &wrapped_key_size) != -EINVAL ||
+	    crypt_hw_wrapped_key_derive_secret(NULL, "wrapped", 7,
+					       &secret, &secret_size) != -EINVAL ||
+	    crypt_format_luks2_hw_wrapped(NULL, "aes", "xts-plain64", NULL,
+					"wrapped", 7, NULL) != -EINVAL)
+		goto fail;
+
+	printf("[OK]\n");
+	return EXIT_SUCCESS;
+fail:
+	crypt_safe_free(wrapped_key);
+	crypt_safe_free(secret);
+	printf("[FAILED]\n");
+	return EXIT_FAILURE;
+}
+
 static void __attribute__((noreturn)) exit_test(const char *msg, int r)
 {
 	if (msg)
@@ -241,6 +268,9 @@ int main(__attribute__ ((unused)) int argc, __attribute__ ((unused))char *argv[]
 
 	if (test_hex_conversion())
 		exit_test("HEX conversion test failed.", EXIT_FAILURE);
+
+	if (test_hw_wrapped_key_api())
+		exit_test("Hardware-wrapped key API test failed.", EXIT_FAILURE);
 
 	exit_test(NULL, EXIT_SUCCESS);
 }
